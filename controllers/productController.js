@@ -1,0 +1,714 @@
+const pool = require('../config/database');
+const crypto = require('crypto');
+
+const {
+  PutObjectCommand,
+  HeadObjectCommand,
+} = require('@aws-sdk/client-s3');
+
+const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
+
+const r2 = require('../config/r2');
+
+const BUCKET_NAME = process.env.R2_BUCKET_NAME;
+const PUBLIC_URL = process.env.R2_PUBLIC_URL?.replace(/\/+$/, '');
+
+const LONGUEUR_MAX_DESCRIPTION = 5000;
+const LONGUEUR_MAX_COMMENTAIRE = 2000;
+const NOMBRE_MAX_IMAGES = 10;
+
+// =====================================================
+// FONCTIONS UTILITAIRES
+// =====================================================
+
+const estIdValide = (id) => {
+  if (typeof id !== 'number' && typeof id !== 'string') {
+    return false;
+  }
+
+  const valeur = String(id);
+
+  if (!/^[1-9]\d*$/.test(valeur)) {
+    return false;
+  }
+
+  const nombre = Number(valeur);
+
+  return Number.isSafeInteger(nombre) && nombre > 0;
+};
+
+const obtenirUserId = (req) => {
+  const id = req.user?.id;
+
+  return estIdValide(id) ? Number(id) : null;
+};
+
+const obtenirProductId = (req) => {
+  const id = req.params.id;
+
+  return estIdValide(id) ? Number(id) : null;
+};
+
+const gererErreurServeur = (res, operation, error) => {
+  console.error(`${operation} :`, error.message);
+
+  if (!res.headersSent) {
+    return res.status(500).json({
+      success: false,
+      message: 'Une erreur serveur est survenue.',
+    });
+  }
+};
+
+const genererUrlsPresignees = async (req, res) => {
+  try {
+    const userId = obtenirUserId(req);
+
+    if (userId === null) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentification invalide.",
+      });
+    }
+
+    const { images } = req.body;
+
+    if (
+      !Array.isArray(images) ||
+      images.length === 0 ||
+      images.length > NOMBRE_MAX_IMAGES
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Tu dois fournir entre 1 et 10 images.",
+      });
+    }
+
+    if (!BUCKET_NAME) {
+      return res.status(500).json({
+        success: false,
+        message: "Configuration R2 manquante.",
+      });
+    }
+
+    const extensions = {
+      "image/jpeg": "jpg",
+      "image/png": "png",
+      "image/webp": "webp",
+    };
+
+    const vendeur = await pool.query(
+      `SELECT id FROM seller_profiles
+       WHERE user_id = $1 LIMIT 1`,
+      [userId]
+    );
+
+    if (vendeur.rows.length === 0) {
+      return res.status(403).json({
+        success: false,
+        message: "Tu dois avoir une boutique pour publier.",
+      });
+    }
+
+    const urls = [];
+
+    for (const image of images) {
+      if (
+        !image ||
+        typeof image.contentType !== "string" ||
+        !extensions[image.contentType]
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Format d'image non autorisé.",
+        });
+      }
+
+        const key =
+  `users/${userId}/products/${crypto.randomUUID()}.${extensions[image.contentType]}`;
+
+      const command = new PutObjectCommand({
+        Bucket: BUCKET_NAME,
+        Key: key,
+        ContentType: image.contentType,
+      });
+
+      const uploadUrl = await getSignedUrl(r2, command, {
+        expiresIn: 300,
+      });
+
+      urls.push({
+        key,
+        uploadUrl,
+        contentType: image.contentType,
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      urls,
+    });
+
+  } catch (error) {
+    console.error(
+      "Erreur génération URL présignée :",
+      error
+    );
+
+    return res.status(500).json({
+      success: false,
+      message: "Impossible de générer les URL présignées.",
+    });
+  }
+};
+
+const finaliserPublication = async (req, res) => {
+  const client = await pool.connect();
+
+  try {
+    const userId = obtenirUserId(req);
+
+    if (userId === null) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentification invalide.",
+      });
+    }
+
+    const { description, imageKeys } = req.body;
+
+    // Vérification de la description
+    if (
+      typeof description !== "string" ||
+      description.trim().length === 0
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "La description est obligatoire.",
+      });
+    }
+
+    const descriptionNettoyee = description.trim();
+
+    if (descriptionNettoyee.length > LONGUEUR_MAX_DESCRIPTION) {
+      return res.status(400).json({
+        success: false,
+        message: `La description ne peut pas dépasser ${LONGUEUR_MAX_DESCRIPTION} caractères.`,
+      });
+    }
+
+    // Vérification du nombre d'images
+    if (
+      !Array.isArray(imageKeys) ||
+      imageKeys.length === 0 ||
+      imageKeys.length > NOMBRE_MAX_IMAGES
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Tu dois fournir entre 1 et 10 images.",
+      });
+    }
+
+    if (!BUCKET_NAME || !PUBLIC_URL) {
+      return res.status(500).json({
+        success: false,
+        message: "Configuration R2 manquante.",
+      });
+    }
+
+    // Vérifier que les clés appartiennent à l'utilisateur
+    const regexCle = new RegExp(
+      `^users/${userId}/products/[a-f0-9-]{36}\\.(jpg|png|webp)$`,
+      "i"
+    );
+
+    if (
+      imageKeys.some(
+        (key) => typeof key !== "string" || !regexCle.test(key)
+      ) ||
+      new Set(imageKeys).size !== imageKeys.length
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Une ou plusieurs clés d'images sont invalides.",
+      });
+    }
+
+    // Vérifier que l'utilisateur possède une boutique
+    const vendeur = await client.query(
+      `SELECT id FROM seller_profiles
+       WHERE user_id = $1 LIMIT 1`,
+      [userId]
+    );
+
+    if (vendeur.rows.length === 0) {
+      return res.status(403).json({
+        success: false,
+        message: "Tu dois avoir une boutique pour publier.",
+      });
+    }
+
+    // Vérifier la présence réelle des images dans R2
+    for (const key of imageKeys) {
+      const resultat = await r2.send(
+        new HeadObjectCommand({
+          Bucket: BUCKET_NAME,
+          Key: key,
+        })
+      );
+
+      if (
+        !["image/jpeg", "image/png", "image/webp"].includes(
+          resultat.ContentType
+        )
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Le format d'une image n'est pas autorisé.",
+        });
+      }
+    }
+
+    // Début de la transaction PostgreSQL
+    await client.query("BEGIN");
+
+    const produit = await client.query(
+      `INSERT INTO products (user_id, description, image_url)
+       VALUES ($1, $2, NULL)
+       RETURNING id, user_id, description, created_at`,
+      [userId, descriptionNettoyee]
+    );
+
+    const produitId = produit.rows[0].id;
+
+    // Enregistrer les références des images
+    for (let i = 0; i < imageKeys.length; i++) {
+      const imageUrl = `${PUBLIC_URL}/${imageKeys[i]}`;
+
+      await client.query(
+        `INSERT INTO product_images
+         (product_id, image_url, position)
+         VALUES ($1, $2, $3)`,
+        [produitId, imageUrl, i + 1]
+      );
+    }
+
+    await client.query("COMMIT");
+
+    return res.status(201).json({
+      success: true,
+      message: "Publication créée avec succès.",
+      product: produit.rows[0],
+      images: imageKeys.map((key, index) => ({
+        image_url: `${PUBLIC_URL}/${key}`,
+        position: index + 1,
+      })),
+    });
+
+  } catch (error) {
+    await client.query("ROLLBACK");
+
+    console.error("Erreur finalisation publication :", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Impossible de finaliser la publication.",
+    });
+
+  } finally {
+    client.release();
+  }
+};
+
+// =====================================================
+// RÉCUPÉRER LES PUBLICATIONS
+// =====================================================
+
+const obtenirProduits = async (req, res) => {
+  try {
+    const result = await pool.query(
+      `
+      SELECT
+        p.id,
+        p.user_id,
+        p.description,
+        p.created_at,
+
+        (
+          SELECT COUNT(*)::int
+          FROM product_supports ps
+          WHERE ps.product_id = p.id
+        ) AS soutiens,
+
+        (
+          SELECT COUNT(*)::int
+          FROM product_comments pc
+          WHERE pc.product_id = p.id
+        ) AS commentaires,
+
+        u.nom,
+        u.prenom,
+
+        s.nom_boutique,
+        s.logo_url,
+        s.localisation,
+
+        COALESCE(
+          JSON_AGG(
+            JSON_BUILD_OBJECT(
+              'id', pi.id,
+              'image_url', pi.image_url,
+              'position', pi.position
+            )
+            ORDER BY pi.position
+          ) FILTER (WHERE pi.id IS NOT NULL),
+          '[]'::json
+        ) AS images
+
+      FROM products p
+
+      INNER JOIN users u
+        ON p.user_id = u.id
+
+      INNER JOIN seller_profiles s
+        ON p.user_id = s.user_id
+
+      LEFT JOIN product_images pi
+        ON p.id = pi.product_id
+
+      GROUP BY
+        p.id,
+        u.id,
+        s.id
+
+      ORDER BY p.created_at DESC, p.id DESC
+      `
+    );
+
+    return res.status(200).json({
+      success: true,
+      products: result.rows,
+    });
+
+    
+
+  } catch (error) {
+    return gererErreurServeur(
+      res,
+      'Erreur récupération produits',
+      error
+    );
+  }
+};
+
+// SOUTENIR / RETIRER LE SOUTIEN
+
+
+const soutenirProduit = async (req, res) => {
+  const userId = obtenirUserId(req);
+  const productId = obtenirProductId(req);
+
+  if (userId === null) {
+    return res.status(401).json({
+      success: false,
+      message: 'Authentification invalide.',
+    });
+  }
+
+  if (productId === null) {
+    return res.status(400).json({
+      success: false,
+      message: 'Identifiant de publication invalide.',
+    });
+  }
+
+  let client;
+  let transactionCommencee = false;
+
+  try {
+    client = await pool.connect();
+
+    await client.query('BEGIN');
+    transactionCommencee = true;
+
+    // Verrouiller la publication pour sérialiser les
+    // changements de soutien portant sur cette publication.
+    const produit = await client.query(
+      `
+      SELECT id
+      FROM products
+      WHERE id = $1
+      FOR UPDATE
+      `,
+      [productId]
+    );
+
+    if (produit.rows.length === 0) {
+      await client.query('ROLLBACK');
+      transactionCommencee = false;
+
+      return res.status(404).json({
+        success: false,
+        message: 'Publication introuvable.',
+      });
+    }
+
+    const soutien = await client.query(
+      `
+      SELECT id
+      FROM product_supports
+      WHERE product_id = $1
+        AND user_id = $2
+      LIMIT 1
+      `,
+      [productId, userId]
+    );
+
+    let aSoutenu;
+
+    if (soutien.rows.length > 0) {
+      await client.query(
+        `
+        DELETE FROM product_supports
+        WHERE product_id = $1
+          AND user_id = $2
+        `,
+        [productId, userId]
+      );
+
+      aSoutenu = false;
+
+    } else {
+      await client.query(
+        `
+        INSERT INTO product_supports (product_id, user_id)
+        VALUES ($1, $2)
+        `,
+        [productId, userId]
+      );
+
+      aSoutenu = true;
+    }
+
+    const compteur = await client.query(
+      `
+      SELECT COUNT(*)::int AS soutiens
+      FROM product_supports
+      WHERE product_id = $1
+      `,
+      [productId]
+    );
+
+    await client.query('COMMIT');
+    transactionCommencee = false;
+
+    return res.status(200).json({
+      success: true,
+      message: aSoutenu
+        ? 'Publication soutenue.'
+        : 'Soutien retiré.',
+      soutiens: compteur.rows[0].soutiens,
+      aSoutenu,
+    });
+
+  } catch (error) {
+    if (client && transactionCommencee) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (rollbackError) {
+        console.error(
+          'Erreur annulation du soutien :',
+          rollbackError.message
+        );
+      }
+    }
+
+    return gererErreurServeur(
+      res,
+      'Erreur soutien publication',
+      error
+    );
+
+  } finally {
+    if (client) {
+      client.release();
+    }
+  }
+};
+
+// =====================================================
+// AJOUTER UN COMMENTAIRE
+// =====================================================
+
+const ajouterCommentaire = async (req, res) => {
+  const userId = obtenirUserId(req);
+  const productId = obtenirProductId(req);
+
+  if (userId === null) {
+    return res.status(401).json({
+      success: false,
+      message: 'Authentification invalide.',
+    });
+  }
+
+  if (productId === null) {
+    return res.status(400).json({
+      success: false,
+      message: 'Identifiant de publication invalide.',
+    });
+  }
+
+  try {
+    const commentaire = req.body?.commentaire;
+
+    if (typeof commentaire !== 'string') {
+      return res.status(400).json({
+        success: false,
+        message: 'Le commentaire doit être du texte.',
+      });
+    }
+
+    const commentaireNettoye = commentaire.trim();
+
+    if (commentaireNettoye.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Le commentaire est obligatoire.',
+      });
+    }
+
+    if (commentaireNettoye.length > LONGUEUR_MAX_COMMENTAIRE) {
+      return res.status(400).json({
+        success: false,
+        message: `Le commentaire ne peut pas dépasser ${LONGUEUR_MAX_COMMENTAIRE} caractères.`,
+      });
+    }
+
+    const produit = await pool.query(
+      `
+      SELECT id
+      FROM products
+      WHERE id = $1
+      LIMIT 1
+      `,
+      [productId]
+    );
+
+    if (produit.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'Publication introuvable.',
+      });
+    }
+
+    const result = await pool.query(
+      `
+      INSERT INTO product_comments (
+        product_id,
+        user_id,
+        commentaire
+      )
+      VALUES ($1, $2, $3)
+      RETURNING
+        id,
+        product_id,
+        user_id,
+        commentaire,
+        created_at
+      `,
+      [
+        productId,
+        userId,
+        commentaireNettoye,
+      ]
+    );
+
+    const compteur = await pool.query(
+      `
+      SELECT COUNT(*)::int AS commentaires
+      FROM product_comments
+      WHERE product_id = $1
+      `,
+      [productId]
+    );
+
+    return res.status(201).json({
+      success: true,
+      message: 'Commentaire ajouté avec succès.',
+      comment: result.rows[0],
+      commentaires: compteur.rows[0].commentaires,
+    });
+
+  } catch (error) {
+    return gererErreurServeur(
+      res,
+      'Erreur ajout commentaire',
+      error
+    );
+  }
+};
+
+// =====================================================
+// RÉCUPÉRER LES COMMENTAIRES
+// =====================================================
+
+const obtenirCommentaires = async (req, res) => {
+  const productId = obtenirProductId(req);
+
+  if (productId === null) {
+    return res.status(400).json({
+      success: false,
+      message: 'Identifiant de publication invalide.',
+    });
+  }
+
+  try {
+    const result = await pool.query(
+      `
+      SELECT
+        pc.id,
+        pc.product_id,
+        pc.user_id,
+        pc.commentaire,
+        pc.created_at,
+        u.nom,
+        u.prenom
+
+      FROM product_comments pc
+
+      INNER JOIN users u
+        ON pc.user_id = u.id
+
+      WHERE pc.product_id = $1
+
+      ORDER BY pc.created_at ASC, pc.id ASC
+      `,
+      [productId]
+    );
+
+    return res.status(200).json({
+      success: true,
+      commentaires: result.rows,
+    });
+
+  } catch (error) {
+    return gererErreurServeur(
+      res,
+      'Erreur récupération commentaires',
+      error
+    );
+  }
+};
+
+// =====================================================
+// EXPORTS
+// =====================================================
+
+module.exports = {
+  obtenirProduits,
+  soutenirProduit,
+  ajouterCommentaire,
+  obtenirCommentaires,
+  genererUrlsPresignees,
+  finaliserPublication,
+};

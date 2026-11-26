@@ -1,0 +1,6 @@
+BEGIN;
+
+ALTER TABLE seller_profiles
+  ADD COLUMN IF NOT EXISTS categorie VARCHAR(80);
+
+COMMIT;
