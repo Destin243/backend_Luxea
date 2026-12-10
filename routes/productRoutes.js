@@ -4,6 +4,7 @@ const router = express.Router();
 const {
   obtenirProduits,
   soutenirProduit,
+  enregistrerPartageProduit,
   ajouterCommentaire,
   obtenirCommentaires,
   genererUrlsPresignees,
@@ -11,6 +12,7 @@ const {
 } = require("../controllers/productController");
 
 const protegerRoute = require("../middleware/authMiddleware");
+const protegerRouteOptionnelle = require("../middleware/authMiddlewareOptionnelle");
 
 // Validation des identifiants
 const validerProduitId = (req, res, next) => {
@@ -27,7 +29,7 @@ const validerProduitId = (req, res, next) => {
 };
 
 // Récupérer les publications
-router.get("/", obtenirProduits);
+router.get("/", protegerRouteOptionnelle, obtenirProduits);
 
 // Générer les URL présignées
 router.post(
@@ -49,6 +51,14 @@ router.post(
   protegerRoute,
   validerProduitId,
   soutenirProduit
+);
+
+// Enregistrer un partage de publication
+router.post(
+  "/:id/partage",
+  protegerRoute,
+  validerProduitId,
+  enregistrerPartageProduit
 );
 
 // Récupérer les commentaires

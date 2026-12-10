@@ -7,6 +7,10 @@ const {
   envoyerMessage,
   obtenirMessages,
   obtenirConversations,
+  obtenirUrlPhotoMessage,
+  enregistrerPhotoMessage,
+  marquerMessagesRecus,
+  marquerMessagesLus,
 } = require('../controllers/messageController');
 
 const protegerRoute = require('../middleware/authMiddleware');
@@ -37,6 +41,35 @@ router.post(
   '/conversation',
   protegerRoute,
   obtenirOuCreerConversation
+);
+
+// Prépare un transfert direct et signé vers R2 pour une photo de message.
+router.post(
+  '/conversation/:conversationId/photos/presigned-url',
+  protegerRoute,
+  validerConversationId,
+  obtenirUrlPhotoMessage
+);
+
+// Finalise l'enregistrement d'une photo déjà transférée vers R2.
+router.post(
+  '/conversation/:conversationId/photos',
+  protegerRoute,
+  validerConversationId,
+  enregistrerPhotoMessage
+);
+
+router.post(
+  '/conversation/:conversationId/delivered',
+  protegerRoute,
+  validerConversationId,
+  marquerMessagesRecus
+);
+router.post(
+  '/conversation/:conversationId/read',
+  protegerRoute,
+  validerConversationId,
+  marquerMessagesLus
 );
 
 // Envoie un message dans une conversation.

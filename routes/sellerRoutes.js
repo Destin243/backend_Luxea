@@ -3,13 +3,22 @@ const express = require("express");
 const {
   creerBoutique,
   obtenirMaBoutique,
+  modifierProfilBoutique,
+  modifierProfilAnnuaireVendeur,
+  obtenirAnnuaireVendeurs,
   obtenirBoutiquePublique,
+  obtenirAvisVendeur,
   genererUrlsPhotosProfil,
   enregistrerPhotosProfil,
+  obtenirPhotosVendeur,
+  obtenirEtatSuiviVendeur,
+  modifierSuiviVendeur,
+  obtenirVendeursSuivis,
   obtenirProduitsVendeur,
 } = require("../controllers/sellerController");
 
 const protegerRoute = require("../middleware/authMiddleware");
+const protegerRouteOptionnelle = require("../middleware/authMiddlewareOptionnelle");
 
 const router = express.Router();
 
@@ -52,6 +61,10 @@ router.get(
   obtenirMaBoutique
 );
 
+router.patch("/me/profile", protegerRoute, verifierCorpsRequete, modifierProfilBoutique);
+router.patch("/me/directory-profile", protegerRoute, verifierCorpsRequete, modifierProfilAnnuaireVendeur);
+router.get("/directory", protegerRoute, obtenirAnnuaireVendeurs);
+
 // Générer des URL temporaires pour envoyer les photos directement à R2.
 router.post(
   "/me/profile-images/presigned-urls",
@@ -68,8 +81,15 @@ router.put(
   enregistrerPhotosProfil
 );
 
-// Récupérer la vitrine publique avec les URL de ses photos.
+router.get("/following", protegerRoute, obtenirVendeursSuivis);
+router.get("/:userId/follow", protegerRoute, obtenirEtatSuiviVendeur);
+router.put("/:userId/follow", protegerRoute, modifierSuiviVendeur);
+router.delete("/:userId/follow", protegerRoute, modifierSuiviVendeur);
+
+// Récupérer la vitrine publique et ses avis.
+router.get("/:userId/reviews", obtenirAvisVendeur);
 router.get("/:userId", obtenirBoutiquePublique);
-router.get("/:userId/products", obtenirProduitsVendeur);
+router.get("/:userId/photos", obtenirPhotosVendeur);
+router.get("/:userId/products", protegerRouteOptionnelle, obtenirProduitsVendeur);
 
 module.exports = router;

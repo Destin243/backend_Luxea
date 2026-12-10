@@ -3,12 +3,24 @@ const bcrypt = require("bcrypt");
 const jwt = require("jsonwebtoken");
 const crypto = require("crypto");
 const {
+  PutObjectCommand,
+  HeadObjectCommand,
+} = require("@aws-sdk/client-s3");
+const { getSignedUrl } = require("@aws-sdk/s3-request-presigner");
+const r2 = require("../config/r2");
+const {
   envoyerSmsCodeReinitialisation,
   normaliserTelephoneE164,
   twilioEstConfigure,
 } = require("../services/smsService");
 
 const CODE_REINITIALISATION_MAX_ESSAIS = 5;
+const TAILLE_MAX_PHOTO_PROFIL = 10 * 1024 * 1024;
+const FORMATS_PHOTO_PROFIL = {
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/webp": "webp",
+};
 
 const hacherCodeReinitialisation = (code) => crypto
   .createHmac("sha256", process.env.JWT_SECRET)
@@ -316,7 +328,7 @@ const moi = async (req, res) => {
     const userId = req.user.id;
 
     const result = await pool.query(
-      `SELECT id, nom, prenom, email, telephone
+      `SELECT id, nom, prenom, email, telephone, profile_photo_url, quartier
        FROM users
        WHERE id = $1`,
       [userId]
@@ -340,6 +352,139 @@ const moi = async (req, res) => {
       success: false,
       message: "Erreur serveur",
     });
+  }
+};
+
+const modifierQuartierUtilisateur = async (req, res) => {
+  const userId = obtenirIdUtilisateurConnecte(req);
+  if (userId === null) {
+    return res.status(401).json({ success: false, message: "Authentification invalide." });
+  }
+  const quartier = req.body?.quartier;
+  if (!req.body || !Object.hasOwn(req.body, "quartier")) {
+    return res.status(400).json({ success: false, message: "Le champ quartier est obligatoire." });
+  }
+  if (quartier !== null && quartier !== undefined && (typeof quartier !== "string" || quartier.trim().length > 160)) {
+    return res.status(400).json({ success: false, message: "Le quartier ne doit pas dépasser 160 caractères." });
+  }
+  try {
+    const result = await pool.query(
+      "UPDATE users SET quartier = $1 WHERE id = $2 RETURNING quartier",
+      [typeof quartier === "string" && quartier.trim() ? quartier.trim() : null, userId]
+    );
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, message: "Utilisateur introuvable." });
+    }
+    return res.status(200).json({ success: true, quartier: result.rows[0].quartier });
+  } catch (error) {
+    console.error("Erreur modification quartier utilisateur :", error.message);
+    return res.status(500).json({ success: false, message: "Impossible d'enregistrer le quartier." });
+  }
+};
+
+// =====================================================
+// PHOTO DE PROFIL DE L'UTILISATEUR CONNECTÉ
+// =====================================================
+
+const obtenirIdUtilisateurConnecte = (req) => {
+  const id = req.user?.id;
+  if ((typeof id !== "number" && typeof id !== "string") || !/^[1-9]\d*$/.test(String(id))) {
+    return null;
+  }
+  const valeur = Number(id);
+  return Number.isSafeInteger(valeur) ? valeur : null;
+};
+
+const genererUrlPhotoProfilUtilisateur = async (req, res) => {
+  const userId = obtenirIdUtilisateurConnecte(req);
+  if (userId === null) {
+    return res.status(401).json({ success: false, message: "Authentification invalide." });
+  }
+
+  const { contentType } = req.body || {};
+  const extension = typeof contentType === "string" && Object.hasOwn(FORMATS_PHOTO_PROFIL, contentType)
+    ? FORMATS_PHOTO_PROFIL[contentType]
+    : null;
+  const bucket = process.env.R2_BUCKET_NAME;
+  if (!extension) {
+    return res.status(400).json({ success: false, message: "Format accepté : JPEG, PNG ou WebP." });
+  }
+  if (!bucket || !process.env.R2_PUBLIC_URL) {
+    return res.status(500).json({ success: false, message: "Configuration Cloudflare R2 manquante." });
+  }
+
+  try {
+    const key = `users/${userId}/profile/photo/${crypto.randomUUID()}.${extension}`;
+    const uploadUrl = await getSignedUrl(
+      r2,
+      new PutObjectCommand({ Bucket: bucket, Key: key, ContentType: contentType }),
+      { expiresIn: 300 }
+    );
+    return res.status(200).json({ success: true, key, uploadUrl, contentType });
+  } catch (error) {
+    console.error("Erreur génération URL photo de profil :", error.message);
+    return res.status(500).json({ success: false, message: "Impossible de préparer l'envoi de la photo." });
+  }
+};
+
+const enregistrerPhotoProfilUtilisateur = async (req, res) => {
+  const userId = obtenirIdUtilisateurConnecte(req);
+  if (userId === null) {
+    return res.status(401).json({ success: false, message: "Authentification invalide." });
+  }
+
+  const { key } = req.body || {};
+  if (typeof key !== "string" || !key.startsWith(`users/${userId}/profile/photo/`)) {
+    return res.status(400).json({ success: false, message: "Clé de photo invalide." });
+  }
+  const bucket = process.env.R2_BUCKET_NAME;
+  const publicUrl = process.env.R2_PUBLIC_URL?.replace(/\/+$/, "");
+  if (!bucket || !publicUrl) {
+    return res.status(500).json({ success: false, message: "Configuration Cloudflare R2 manquante." });
+  }
+
+  try {
+    const objet = await r2.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
+    if (
+      !Object.hasOwn(FORMATS_PHOTO_PROFIL, objet.ContentType) ||
+      !Number.isFinite(objet.ContentLength) ||
+      objet.ContentLength > TAILLE_MAX_PHOTO_PROFIL
+    ) {
+      return res.status(400).json({ success: false, message: "Photo invalide ou trop volumineuse (10 Mo maximum)." });
+    }
+    const photoUrl = `${publicUrl}/${key}`;
+    const result = await pool.query(
+      `UPDATE users SET profile_photo_url = $1 WHERE id = $2 RETURNING profile_photo_url`,
+      [photoUrl, userId]
+    );
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, message: "Utilisateur introuvable." });
+    }
+    return res.status(200).json({ success: true, profile_photo_url: result.rows[0].profile_photo_url });
+  } catch (error) {
+    console.error("Erreur enregistrement photo de profil :", error.message);
+    return res.status(500).json({ success: false, message: "Impossible d'enregistrer la photo du profil." });
+  }
+};
+
+const obtenirPhotoProfilUtilisateur = async (req, res) => {
+  const userId = obtenirIdUtilisateurConnecte(req);
+  if (userId === null) {
+    return res.status(401).json({ success: false, message: "Authentification invalide." });
+  }
+
+  try {
+    const result = await pool.query(
+      "SELECT profile_photo_url FROM users WHERE id = $1",
+      [userId]
+    );
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, message: "Utilisateur introuvable." });
+    }
+    return res.status(200).json({ success: true, profile_photo_url: result.rows[0].profile_photo_url });
+  } catch (error) {
+    console.error("Erreur récupération photo de profil :", error.message);
+    return res.status(500).json({ success: false, message: "Impossible de récupérer la photo du profil." });
   }
 };
 
@@ -693,4 +838,8 @@ module.exports = {
   verifierCodeReinitialisation,
   reinitialiserMotDePasse,
   moi,
+  modifierQuartierUtilisateur,
+  genererUrlPhotoProfilUtilisateur,
+  enregistrerPhotoProfilUtilisateur,
+  obtenirPhotoProfilUtilisateur,
 };

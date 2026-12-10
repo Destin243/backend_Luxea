@@ -20,6 +20,13 @@ const LONGUEUR_MAX_LOGO_URL = 2048;
 const TAILLE_MAX_IMAGE = 10 * 1024 * 1024;
 const BUCKET_NAME = process.env.R2_BUCKET_NAME;
 const PUBLIC_URL = process.env.R2_PUBLIC_URL?.replace(/\/+$/, "");
+
+const urlPubliquePhotoProfil = (url) => {
+  if (typeof url !== "string" || !url.trim()) return null;
+  const valeur = url.trim();
+  if (/^https?:\/\//i.test(valeur)) return valeur;
+  return PUBLIC_URL ? `${PUBLIC_URL}/${valeur.replace(/^\/+/, "")}` : null;
+};
 const FORMATS_IMAGE = {
   "image/jpeg": "jpg",
   "image/png": "png",
@@ -94,6 +101,7 @@ const creerBoutique = async (req, res) => {
     const {
       nom_boutique,
       categorie,
+      quartier,
       localisation,
       description,
       telephone,
@@ -108,10 +116,23 @@ const creerBoutique = async (req, res) => {
       });
     }
 
-    if (!estTexteValide(categorie, LONGUEUR_MAX_CATEGORIE)) {
+    if (
+      categorie !== undefined && categorie !== null && categorie !== "" &&
+      !estTexteValide(categorie, LONGUEUR_MAX_CATEGORIE)
+    ) {
       return res.status(400).json({
         success: false,
-        message: "La catégorie de la boutique est obligatoire et ne doit pas dépasser 80 caractères."
+        message: "La catégorie ne doit pas dépasser 80 caractères."
+      });
+    }
+
+    if (
+      quartier !== undefined && quartier !== null && quartier !== "" &&
+      !estTexteValide(quartier, 160)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Le quartier ne doit pas dépasser 160 caractères."
       });
     }
 
@@ -213,17 +234,20 @@ const creerBoutique = async (req, res) => {
         user_id,
         nom_boutique,
         categorie,
+        quartier,
         localisation,
         description,
         telephone,
         logo_url
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
       RETURNING
         id,
         user_id,
         nom_boutique,
         categorie,
+        quartier,
+        is_verified,
         localisation,
         description,
         telephone,
@@ -233,7 +257,8 @@ const creerBoutique = async (req, res) => {
       [
         userId,
         nom_boutique.trim(),
-        categorie.trim(),
+        typeof categorie === "string" && categorie.trim() ? categorie.trim() : null,
+        typeof quartier === "string" && quartier.trim() ? quartier.trim() : null,
         localisation.trim(),
         typeof description === "string" && description.trim()
           ? description.trim()
@@ -294,14 +319,20 @@ const obtenirMaBoutique = async (req, res) => {
         s.user_id,
         s.nom_boutique,
         s.categorie,
+        s.quartier,
+        s.is_verified,
         s.description,
         s.telephone,
         s.logo_url,
         s.localisation,
         s.created_at,
-        m.profile_photo_url,
-        m.cover_photo_url
+        COALESCE(u.profile_photo_url, m.profile_photo_url, s.logo_url) AS profile_photo_url,
+        m.cover_photo_url,
+        (SELECT COUNT(*)::int FROM seller_follows sf WHERE sf.seller_user_id = s.user_id) AS followers_count,
+        (SELECT COUNT(*)::int FROM seller_follows sf WHERE sf.follower_user_id = s.user_id) AS following_count,
+        (SELECT COUNT(*)::int FROM products p WHERE p.user_id = s.user_id) AS products_count
       FROM seller_profiles s
+      JOIN users u ON u.id = s.user_id
       LEFT JOIN seller_profile_media m ON m.seller_profile_id = s.id
       WHERE s.user_id = $1
       LIMIT 1
@@ -317,10 +348,14 @@ const obtenirMaBoutique = async (req, res) => {
       });
     }
 
+    const boutique = {
+      ...result.rows[0],
+      profile_photo_url: urlPubliquePhotoProfil(result.rows[0].profile_photo_url),
+    };
     return res.status(200).json({
       success: true,
       estVendeur: true,
-      boutique: result.rows[0]
+      boutique
     });
 
   } catch (error) {
@@ -329,6 +364,228 @@ const obtenirMaBoutique = async (req, res) => {
       "Erreur récupération boutique",
       error
     );
+  }
+};
+
+
+const modifierProfilBoutique = async (req, res) => {
+  const userId = obtenirUserId(req);
+  if (userId === null) {
+    return res.status(401).json({ success: false, message: "Authentification invalide." });
+  }
+  const body = req.body;
+  const champs = ["nom_boutique", "categorie", "localisation", "telephone", "description"];
+  const modifies = Object.fromEntries(champs.map((champ) => [champ, Object.hasOwn(body, champ)]));
+  if (!Object.values(modifies).some(Boolean)) {
+    return res.status(400).json({ success: false, message: "Aucune information à modifier." });
+  }
+
+  const nom = body.nom_boutique;
+  const categorie = body.categorie == null || body.categorie === "" ? null : body.categorie;
+  const localisation = body.localisation;
+  const telephone = body.telephone == null || body.telephone === "" ? null : body.telephone;
+  const description = body.description == null || body.description === "" ? null : body.description;
+
+  if (modifies.nom_boutique && !estTexteValide(nom, LONGUEUR_MAX_NOM)) {
+    return res.status(400).json({ success: false, message: "Le nom de la boutique est obligatoire et ne doit pas dépasser 100 caractères." });
+  }
+  if (modifies.categorie && categorie !== null && !estTexteValide(categorie, LONGUEUR_MAX_CATEGORIE)) {
+    return res.status(400).json({ success: false, message: "La catégorie ne doit pas dépasser 80 caractères." });
+  }
+  if (modifies.localisation && !estTexteValide(localisation, LONGUEUR_MAX_LOCALISATION)) {
+    return res.status(400).json({ success: false, message: "La localisation est obligatoire et ne doit pas dépasser 300 caractères." });
+  }
+  if (modifies.telephone && telephone !== null &&
+      (typeof telephone !== "string" || telephone.trim().length > LONGUEUR_MAX_TELEPHONE)) {
+    return res.status(400).json({ success: false, message: "Le numéro de téléphone ne doit pas dépasser 30 caractères." });
+  }
+  if (modifies.description && description !== null &&
+      (typeof description !== "string" || description.trim().length > LONGUEUR_MAX_DESCRIPTION)) {
+    return res.status(400).json({ success: false, message: "La description ne doit pas dépasser 2000 caractères." });
+  }
+
+  try {
+    const result = await pool.query(
+      `UPDATE seller_profiles
+       SET nom_boutique = CASE WHEN $2::boolean THEN $3::varchar ELSE nom_boutique END,
+           categorie = CASE WHEN $4::boolean THEN $5::varchar ELSE categorie END,
+           localisation = CASE WHEN $6::boolean THEN $7::varchar ELSE localisation END,
+           telephone = CASE WHEN $8::boolean THEN $9::varchar ELSE telephone END,
+           description = CASE WHEN $10::boolean THEN $11::text ELSE description END
+       WHERE user_id = $1
+       RETURNING id, user_id, nom_boutique, categorie, quartier, is_verified,
+                 localisation, description, telephone, logo_url, created_at`,
+      [
+        userId,
+        modifies.nom_boutique,
+        typeof nom === "string" ? nom.trim() : null,
+        modifies.categorie,
+        typeof categorie === "string" ? categorie.trim() : null,
+        modifies.localisation,
+        typeof localisation === "string" ? localisation.trim() : null,
+        modifies.telephone,
+        typeof telephone === "string" ? telephone.trim() : null,
+        modifies.description,
+        typeof description === "string" ? description.trim() : null,
+      ]
+    );
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, message: "Boutique introuvable." });
+    }
+    return res.status(200).json({ success: true, boutique: result.rows[0] });
+  } catch (error) {
+    return repondreErreurServeur(res, "Erreur modification boutique", error);
+  }
+};
+
+const modifierProfilAnnuaireVendeur = async (req, res) => {
+  const userId = obtenirUserId(req);
+  if (userId === null) {
+    return res.status(401).json({ success: false, message: "Authentification invalide." });
+  }
+  const body = req.body;
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return res.status(400).json({ success: false, message: "Données de requête invalides." });
+  }
+  const modifierCategorie = Object.hasOwn(body, "categorie");
+  const modifierQuartier = Object.hasOwn(body, "quartier");
+  if (!modifierCategorie && !modifierQuartier) {
+    return res.status(400).json({ success: false, message: "Indique la catégorie ou le quartier à modifier." });
+  }
+  const categorie = body.categorie == null || body.categorie === ""
+    ? null
+    : body.categorie;
+  const quartier = body.quartier == null || body.quartier === ""
+    ? null
+    : body.quartier;
+  if (modifierCategorie && categorie !== null && !estTexteValide(categorie, LONGUEUR_MAX_CATEGORIE)) {
+    return res.status(400).json({ success: false, message: "La catégorie ne doit pas dépasser 80 caractères." });
+  }
+  if (modifierQuartier && quartier !== null && !estTexteValide(quartier, 160)) {
+    return res.status(400).json({ success: false, message: "Le quartier ne doit pas dépasser 160 caractères." });
+  }
+  try {
+    const result = await pool.query(
+      `UPDATE seller_profiles
+       SET categorie = CASE WHEN $2::boolean THEN $3::varchar ELSE categorie END,
+           quartier = CASE WHEN $4::boolean THEN $5::varchar ELSE quartier END
+       WHERE user_id = $1
+       RETURNING id, user_id, nom_boutique, categorie, quartier, is_verified, localisation`,
+      [
+        userId,
+        modifierCategorie,
+        typeof categorie === "string" ? categorie.trim() : null,
+        modifierQuartier,
+        typeof quartier === "string" ? quartier.trim() : null,
+      ]
+    );
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, message: "Boutique introuvable." });
+    }
+    return res.status(200).json({ success: true, boutique: result.rows[0] });
+  } catch (error) {
+    return repondreErreurServeur(res, "Erreur modification profil annuaire", error);
+  }
+};
+
+const SELECT_VENDEURS_ANNUAIRE = `
+  SELECT
+    s.id,
+    s.user_id,
+    s.nom_boutique,
+    s.categorie,
+    s.quartier,
+    s.localisation,
+    s.is_verified,
+    s.created_at,
+    u.nom,
+    u.prenom,
+    u.universite,
+    COALESCE(m.profile_photo_url, u.profile_photo_url, s.logo_url) AS profile_photo_url,
+    (SELECT COUNT(*)::int FROM seller_follows sf WHERE sf.seller_user_id = s.user_id) AS followers_count,
+    (SELECT COUNT(*)::int FROM products p WHERE p.user_id = s.user_id) AS products_count,
+    (SELECT COUNT(DISTINCT ps.user_id)::int
+       FROM products p
+       JOIN product_supports ps ON ps.product_id = p.id
+      WHERE p.user_id = s.user_id) AS soutiens_count,
+    COALESCE(preview.miniatures, '[]'::json) AS miniatures,
+    COALESCE(s.is_verified, FALSE) AS verified,
+    (s.created_at >= NOW() - INTERVAL '30 days') AS nouveau,
+    EXISTS(
+      SELECT 1 FROM seller_follows sf
+      WHERE sf.follower_user_id = $1 AND sf.seller_user_id = s.user_id
+    ) AS following
+  FROM seller_profiles s
+  JOIN users u ON u.id = s.user_id
+  LEFT JOIN seller_profile_media m ON m.seller_profile_id = s.id
+  LEFT JOIN LATERAL (
+    SELECT COALESCE(
+      JSON_AGG(JSON_BUILD_OBJECT('id', p.id, 'image_url', p.image_url) ORDER BY p.created_at DESC, p.id DESC),
+      '[]'::json
+    ) AS miniatures
+    FROM (
+      SELECT p.id, p.created_at,
+        COALESCE((SELECT pi.image_url FROM product_images pi
+         WHERE pi.product_id = p.id
+         ORDER BY pi.position ASC, pi.id ASC LIMIT 1), p.image_url) AS image_url
+      FROM products p
+      WHERE p.user_id = s.user_id
+      ORDER BY p.created_at DESC, p.id DESC
+      LIMIT 3
+    ) p
+  ) preview ON TRUE
+`;
+
+const obtenirAnnuaireVendeurs = async (req, res) => {
+  const userId = obtenirUserId(req);
+  if (userId === null) {
+    return res.status(401).json({ success: false, message: "Authentification invalide." });
+  }
+  const q = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 120) : "";
+  const categorie = typeof req.query.categorie === "string" ? req.query.categorie.trim() : null;
+  const quartier = typeof req.query.quartier === "string" ? req.query.quartier.trim().slice(0, 160) : null;
+  const verifies = req.query.verifie === "true";
+  const limit = Number.isInteger(Number(req.query.limit))
+    ? Math.max(1, Math.min(30, Number(req.query.limit)))
+    : 12;
+  const offset = Number.isInteger(Number(req.query.offset))
+    ? Math.max(0, Number(req.query.offset))
+    : 0;
+  const termesCategorie = {
+    Mode: "(mode|vêtement|vetement|fashion)",
+    Tech: "(tech|technolog|informatique|électronique|electronique)",
+    "Beauté": "(beauté|beaute|cosmétique|cosmetique|beauty)",
+    "Alimentation": "(alimentation|alimentaire|restaurant|food|cuisine)",
+  };
+  const motif = categorie === "Autres"
+    ? "^(?!.*(mode|vêtement|vetement|fashion|tech|technolog|informatique|électronique|electronique|beauté|beaute|cosmétique|cosmetique|beauty|alimentation|alimentaire|restaurant|food|cuisine)).*$"
+    : termesCategorie[categorie] || null;
+  try {
+    const result = await pool.query(
+      `${SELECT_VENDEURS_ANNUAIRE}
+       WHERE s.user_id <> $1
+         AND ($2::text = '' OR
+           CONCAT_WS(' ', u.nom, u.prenom, s.nom_boutique) ILIKE '%' || $2 || '%' OR
+           EXISTS (SELECT 1 FROM products p WHERE p.user_id = s.user_id AND p.description ILIKE '%' || $2 || '%'))
+         AND ($3::text IS NULL OR COALESCE(s.categorie, '') ~* $3)
+         AND (NOT $4::boolean OR s.is_verified = TRUE)
+         AND ($5::text IS NULL OR LOWER(COALESCE(s.quartier, '')) = LOWER($5))
+       ORDER BY (s.created_at >= NOW() - INTERVAL '30 days') DESC,
+                s.created_at DESC, s.id DESC
+       LIMIT $6 OFFSET $7`,
+      [userId, q, motif, verifies, quartier || null, limit + 1, offset]
+    );
+    const hasMore = result.rows.length > limit;
+    const vendeurs = hasMore ? result.rows.slice(0, limit) : result.rows;
+    return res.status(200).json({
+      success: true,
+      vendeurs,
+      has_more: hasMore,
+      limit,
+      offset,
+    });
+  } catch (error) {
+    return repondreErreurServeur(res, "Erreur récupération annuaire vendeurs", error);
   }
 };
 
@@ -344,9 +601,14 @@ const obtenirBoutiquePublique = async (req, res) => {
 
   try {
     const result = await pool.query(
-      `SELECT s.id, s.user_id, s.nom_boutique, s.categorie, s.description, s.telephone,
+      `SELECT s.id, s.user_id, s.nom_boutique, s.categorie, s.quartier,
+              s.is_verified, s.description, s.telephone,
               s.logo_url, s.localisation, s.created_at,
-              m.profile_photo_url, m.cover_photo_url,
+              COALESCE(u.profile_photo_url, m.profile_photo_url, s.logo_url) AS profile_photo_url,
+              m.cover_photo_url,
+              (SELECT COUNT(*)::int FROM seller_follows sf WHERE sf.seller_user_id = s.user_id) AS followers_count,
+              (SELECT COUNT(*)::int FROM seller_follows sf WHERE sf.follower_user_id = s.user_id) AS following_count,
+              (SELECT COUNT(*)::int FROM products p WHERE p.user_id = s.user_id) AS products_count,
               u.nom, u.prenom, u.universite
        FROM seller_profiles s
        JOIN users u ON u.id = s.user_id
@@ -359,9 +621,69 @@ const obtenirBoutiquePublique = async (req, res) => {
       return res.status(404).json({ success: false, message: "Boutique introuvable." });
     }
 
-    return res.status(200).json({ success: true, boutique: result.rows[0] });
+    const boutique = {
+      ...result.rows[0],
+      profile_photo_url: urlPubliquePhotoProfil(result.rows[0].profile_photo_url),
+    };
+    return res.status(200).json({ success: true, boutique });
   } catch (error) {
     return repondreErreurServeur(res, "Erreur récupération boutique publique", error);
+  }
+};
+
+
+// ========================================
+// OBTENIR LES AVIS D'UNE BOUTIQUE
+// ========================================
+
+const obtenirAvisVendeur = async (req, res) => {
+  const userId = req.params.userId;
+  if (!/^[1-9]\d*$/.test(userId) || !Number.isSafeInteger(Number(userId))) {
+    return res.status(400).json({ success: false, message: "Identifiant vendeur invalide." });
+  }
+  const limite = Number.isInteger(Number(req.query.limit))
+    ? Math.max(1, Math.min(50, Number(req.query.limit)))
+    : 20;
+  const offset = Number.isInteger(Number(req.query.offset))
+    ? Math.max(0, Number(req.query.offset))
+    : 0;
+
+  try {
+    const [statistiques, avis] = await Promise.all([
+      pool.query(
+        `SELECT ROUND(AVG(r.note)::numeric, 1) AS note_moyenne,
+                COUNT(r.id)::int AS nombre_avis
+         FROM seller_profiles s
+         LEFT JOIN seller_reviews r ON r.seller_user_id = s.user_id
+         WHERE s.user_id = $1
+         GROUP BY s.user_id`,
+        [Number(userId)]
+      ),
+      pool.query(
+        `SELECT r.id, r.seller_user_id, r.reviewer_user_id,
+                r.note, r.commentaire, r.created_at,
+                u.nom, u.prenom, u.profile_photo_url
+         FROM seller_reviews r
+         JOIN users u ON u.id = r.reviewer_user_id
+         WHERE r.seller_user_id = $1
+         ORDER BY r.created_at DESC, r.id DESC
+         LIMIT $2 OFFSET $3`,
+        [Number(userId), limite, offset]
+      ),
+    ]);
+    if (statistiques.rows.length === 0) {
+      return res.status(404).json({ success: false, message: "Boutique introuvable." });
+    }
+    return res.status(200).json({
+      success: true,
+      note_moyenne: statistiques.rows[0].note_moyenne,
+      nombre_avis: statistiques.rows[0].nombre_avis,
+      avis: avis.rows,
+      limit: limite,
+      offset,
+    });
+  } catch (error) {
+    return repondreErreurServeur(res, "Erreur récupération avis vendeur", error);
   }
 };
 
@@ -484,6 +806,183 @@ const enregistrerPhotosProfil = async (req, res) => {
   }
 };
 
+const obtenirVendeursSuivis = async (req, res) => {
+  const userId = obtenirUserId(req);
+  if (userId === null) {
+    return res.status(401).json({
+      success: false,
+      message: "Authentification invalide.",
+    });
+  }
+
+  try {
+    const result = await pool.query(
+      `SELECT seller_user_id
+       FROM seller_follows
+       WHERE follower_user_id = $1
+       ORDER BY created_at DESC`,
+      [userId]
+    );
+    const vendeurIds = result.rows.map((row) => row.seller_user_id);
+    const vendeurs = vendeurIds.length === 0
+      ? []
+      : (await pool.query(
+          `${SELECT_VENDEURS_ANNUAIRE}
+           WHERE s.user_id = ANY($2::int[])
+           ORDER BY ARRAY_POSITION($2::int[], s.user_id)`,
+          [userId, vendeurIds]
+        )).rows;
+    return res.status(200).json({
+      success: true,
+      vendeur_ids: vendeurIds,
+      vendeurs,
+    });
+  } catch (error) {
+    return repondreErreurServeur(res, "Erreur récupération vendeurs suivis", error);
+  }
+};
+
+const validerUserIdVendeur = (req) => {
+  const id = req.params.userId;
+  if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))) {
+    return null;
+  }
+  return Number(id);
+};
+
+const obtenirEtatSuiviVendeur = async (req, res) => {
+  const followerId = obtenirUserId(req);
+  const sellerId = validerUserIdVendeur(req);
+  if (followerId === null || sellerId === null) {
+    return res.status(400).json({ success: false, message: "Identifiant invalide." });
+  }
+
+  try {
+    const seller = await pool.query(
+      "SELECT 1 FROM seller_profiles WHERE user_id = $1 LIMIT 1",
+      [sellerId]
+    );
+    if (seller.rows.length === 0) {
+      return res.status(404).json({ success: false, message: "Vendeur introuvable." });
+    }
+
+    const result = await pool.query(
+      `SELECT
+         EXISTS(
+           SELECT 1 FROM seller_follows
+           WHERE follower_user_id = $1 AND seller_user_id = $2
+         ) AS following,
+         (SELECT COUNT(*)::int FROM seller_follows WHERE seller_user_id = $2) AS followers_count`,
+      [followerId, sellerId]
+    );
+    return res.status(200).json({ success: true, ...result.rows[0] });
+  } catch (error) {
+    return repondreErreurServeur(res, "Erreur état suivi vendeur", error);
+  }
+};
+
+const modifierSuiviVendeur = async (req, res) => {
+  const followerId = obtenirUserId(req);
+  const sellerId = validerUserIdVendeur(req);
+  if (followerId === null || sellerId === null) {
+    return res.status(400).json({ success: false, message: "Identifiant invalide." });
+  }
+  if (req.method === "PUT" && followerId === sellerId) {
+    return res.status(400).json({
+      success: false,
+      message: "Vous ne pouvez pas vous suivre vous-même.",
+    });
+  }
+
+  try {
+    const seller = await pool.query(
+      "SELECT 1 FROM seller_profiles WHERE user_id = $1 LIMIT 1",
+      [sellerId]
+    );
+    if (seller.rows.length === 0) {
+      return res.status(404).json({ success: false, message: "Vendeur introuvable." });
+    }
+
+    if (req.method === "PUT") {
+      await pool.query(
+        `INSERT INTO seller_follows (follower_user_id, seller_user_id)
+         VALUES ($1, $2)
+         ON CONFLICT DO NOTHING`,
+        [followerId, sellerId]
+      );
+    } else {
+      await pool.query(
+        "DELETE FROM seller_follows WHERE follower_user_id = $1 AND seller_user_id = $2",
+        [followerId, sellerId]
+      );
+    }
+
+    const result = await pool.query(
+      `SELECT
+         EXISTS(
+           SELECT 1 FROM seller_follows
+           WHERE follower_user_id = $1 AND seller_user_id = $2
+         ) AS following,
+         (SELECT COUNT(*)::int FROM seller_follows WHERE seller_user_id = $2) AS followers_count`,
+      [followerId, sellerId]
+    );
+    return res.status(200).json({ success: true, ...result.rows[0] });
+  } catch (error) {
+    return repondreErreurServeur(res, "Erreur modification suivi vendeur", error);
+  }
+};
+
+// ========================================
+// OBTENIR TOUTES LES PHOTOS D'UN VENDEUR
+// ========================================
+
+const obtenirPhotosVendeur = async (req, res) => {
+  const userId = req.params.userId;
+  if (!/^[1-9]\d*$/.test(userId) || !Number.isSafeInteger(Number(userId))) {
+    return res.status(400).json({
+      success: false,
+      message: "Identifiant vendeur invalide.",
+    });
+  }
+
+  try {
+    const result = await pool.query(
+      `SELECT
+         COUNT(DISTINCT p.id)::int AS total_publications,
+         COUNT(pi.id)::int AS total_photos,
+         COALESCE(
+           JSON_AGG(
+             JSON_BUILD_OBJECT(
+               'photo_id', pi.id,
+               'product_id', p.id,
+               'image_url', pi.image_url,
+               'position', pi.position,
+               'description', p.description,
+               'created_at', p.created_at
+             ) ORDER BY p.created_at DESC, p.id DESC, pi.position ASC, pi.id ASC
+           ) FILTER (WHERE pi.id IS NOT NULL),
+           '[]'::json
+         ) AS photos
+       FROM products p
+       INNER JOIN seller_profiles s ON s.user_id = p.user_id
+       LEFT JOIN product_images pi ON pi.product_id = p.id
+       WHERE p.user_id = $1`,
+      [Number(userId)]
+    );
+
+    const donnees = result.rows[0];
+    return res.status(200).json({
+      success: true,
+      user_id: Number(userId),
+      total_publications: donnees.total_publications,
+      total_photos: donnees.total_photos,
+      photos: donnees.photos,
+    });
+  } catch (error) {
+    return repondreErreurServeur(res, "Erreur récupération photos vendeur", error);
+  }
+};
+
 // ========================================
 // OBTENIR LES PRODUITS D'UN VENDEUR
 // ========================================
@@ -505,8 +1004,16 @@ const obtenirProduitsVendeur = async (req, res) => {
          p.description,
          p.created_at,
          (SELECT COUNT(*)::int FROM product_supports ps WHERE ps.product_id = p.id) AS soutiens,
+         (SELECT COUNT(*)::int FROM product_comments pc WHERE pc.product_id = p.id) AS commentaires,
+         (SELECT COUNT(*)::int FROM product_shares ps WHERE ps.product_id = p.id) AS partages,
+         EXISTS (
+           SELECT 1 FROM product_supports ps_me
+           WHERE ps_me.product_id = p.id AND ps_me.user_id = $2
+         ) AS a_soutenu,
          u.nom,
          u.prenom,
+         u.universite,
+         COALESCE(u.profile_photo_url, m.profile_photo_url, s.logo_url) AS profile_photo_url,
          s.nom_boutique,
          s.logo_url,
          s.localisation,
@@ -516,25 +1023,37 @@ const obtenirProduitsVendeur = async (req, res) => {
                'id', pi.id,
                'image_url', pi.image_url,
                'position', pi.position
-             ) ORDER BY pi.position
+             ) ORDER BY pi.position, pi.id
            ) FILTER (WHERE pi.id IS NOT NULL),
-           '[]'::json
-         ) AS images
+           CASE WHEN p.image_url IS NULL THEN '[]'::json
+                ELSE JSON_BUILD_ARRAY(JSON_BUILD_OBJECT('image_url', p.image_url, 'position', 0))
+           END
+         ) AS images,
+         COALESCE(
+           (SELECT pi.image_url FROM product_images pi
+            WHERE pi.product_id = p.id
+            ORDER BY pi.position, pi.id LIMIT 1),
+           p.image_url
+         ) AS cover_image_url
        FROM products p
        INNER JOIN users u ON p.user_id = u.id
        INNER JOIN seller_profiles s ON p.user_id = s.user_id
        LEFT JOIN product_images pi ON p.id = pi.product_id
+       LEFT JOIN seller_profile_media m ON m.seller_profile_id = s.id
        WHERE p.user_id = $1
-       GROUP BY p.id, u.id, s.id
+       GROUP BY p.id, u.id, s.id, m.profile_photo_url
        ORDER BY p.created_at DESC, p.id DESC`,
-      [Number(userId)]
+      [Number(userId), obtenirUserId(req)]
     );
 
     return res.status(200).json({
       success: true,
       user_id: Number(userId),
       total: result.rows.length,
-      products: result.rows,
+      products: result.rows.map((produit) => ({
+        ...produit,
+        profile_photo_url: urlPubliquePhotoProfil(produit.profile_photo_url),
+      })),
     });
   } catch (error) {
     return repondreErreurServeur(res, "Erreur récupération produits vendeur", error);
@@ -548,8 +1067,16 @@ const obtenirProduitsVendeur = async (req, res) => {
 module.exports = {
   creerBoutique,
   obtenirMaBoutique,
+  modifierProfilBoutique,
   obtenirBoutiquePublique,
+  obtenirAvisVendeur,
+  obtenirAnnuaireVendeurs,
+  modifierProfilAnnuaireVendeur,
   genererUrlsPhotosProfil,
   enregistrerPhotosProfil,
+  obtenirPhotosVendeur,
+  obtenirEtatSuiviVendeur,
+  modifierSuiviVendeur,
+  obtenirVendeursSuivis,
   obtenirProduitsVendeur,
 };

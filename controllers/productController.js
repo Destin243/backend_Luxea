@@ -13,6 +13,13 @@ const r2 = require('../config/r2');
 const BUCKET_NAME = process.env.R2_BUCKET_NAME;
 const PUBLIC_URL = process.env.R2_PUBLIC_URL?.replace(/\/+$/, '');
 
+const urlPubliquePhoto = (url) => {
+  if (typeof url !== 'string' || !url.trim()) return null;
+  const valeur = url.trim();
+  if (/^https?:\/\//i.test(valeur)) return valeur;
+  return PUBLIC_URL ? `${PUBLIC_URL}/${valeur.replace(/^\/+/, '')}` : null;
+};
+
 const LONGUEUR_MAX_DESCRIPTION = 5000;
 const LONGUEUR_MAX_COMMENTAIRE = 2000;
 const NOMBRE_MAX_IMAGES = 10;
@@ -325,8 +332,18 @@ const finaliserPublication = async (req, res) => {
 // =====================================================
 
 const obtenirProduits = async (req, res) => {
+  const limitValue = req.query.limit === undefined ? 10 : Number(req.query.limit);
+  const offset = req.query.offset === undefined ? 0 : Number(req.query.offset);
+  if (!Number.isSafeInteger(limitValue) || limitValue < 1 ||
+    !Number.isSafeInteger(offset) || offset < 0) {
+    return res.status(400).json({ success: false, message: "Paramètres limit ou offset invalides." });
+  }
+  const limit = Math.min(limitValue, 30);
+  const userId = obtenirUserId(req);
+
   try {
-    const result = await pool.query(
+    const [result, totalResult] = await Promise.all([
+      pool.query(
       `
       SELECT
         p.id,
@@ -346,11 +363,25 @@ const obtenirProduits = async (req, res) => {
           WHERE pc.product_id = p.id
         ) AS commentaires,
 
+        (
+          SELECT COUNT(*)::int
+          FROM product_shares ps
+          WHERE ps.product_id = p.id
+        ) AS partages,
+
+        EXISTS (
+          SELECT 1
+          FROM product_supports ps_me
+          WHERE ps_me.product_id = p.id
+            AND ps_me.user_id = $3
+        ) AS a_soutenu,
+
         u.nom,
         u.prenom,
 
         s.nom_boutique,
         s.logo_url,
+        COALESCE(u.profile_photo_url, m.profile_photo_url, s.logo_url) AS profile_photo_url,
         s.localisation,
 
         COALESCE(
@@ -376,18 +407,40 @@ const obtenirProduits = async (req, res) => {
       LEFT JOIN product_images pi
         ON p.id = pi.product_id
 
+      LEFT JOIN seller_profile_media m
+        ON m.seller_profile_id = s.id
+
       GROUP BY
         p.id,
         u.id,
-        s.id
+        s.id,
+        m.profile_photo_url
 
       ORDER BY p.created_at DESC, p.id DESC
-      `
-    );
+      LIMIT $1 OFFSET $2
+      `,
+      [limit, offset, userId]
+      ),
+      pool.query(
+        `SELECT COUNT(*)::int AS total FROM products p
+         INNER JOIN seller_profiles s ON s.user_id = p.user_id`
+      ),
+    ]);
 
+    const produits = result.rows.map((produit) => ({
+      ...produit,
+      profile_photo_url: urlPubliquePhoto(produit.profile_photo_url),
+    }));
+    const total = totalResult.rows[0].total;
+    const nextOffset = offset + result.rows.length;
     return res.status(200).json({
       success: true,
-      products: result.rows,
+      products: produits,
+      total,
+      limit,
+      offset,
+      next_offset: nextOffset,
+      has_more: nextOffset < total,
     });
 
     
@@ -533,6 +586,55 @@ const soutenirProduit = async (req, res) => {
     if (client) {
       client.release();
     }
+  }
+};
+
+// Enregistrer un partage et renvoyer le compteur de la publication.
+const enregistrerPartageProduit = async (req, res) => {
+  const userId = obtenirUserId(req);
+  const productId = obtenirProductId(req);
+
+  if (userId === null) {
+    return res.status(401).json({
+      success: false,
+      message: 'Authentification invalide.',
+    });
+  }
+
+  if (productId === null) {
+    return res.status(400).json({
+      success: false,
+      message: 'Identifiant de publication invalide.',
+    });
+  }
+
+  try {
+    const insertion = await pool.query(
+      `INSERT INTO product_shares (product_id, user_id)
+       SELECT id, $2 FROM products WHERE id = $1
+       RETURNING product_id`,
+      [productId, userId]
+    );
+
+    if (insertion.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'Publication introuvable.',
+      });
+    }
+
+    const compteur = await pool.query(
+      `SELECT COUNT(*)::int AS partages
+       FROM product_shares WHERE product_id = $1`,
+      [productId]
+    );
+
+    return res.status(200).json({
+      success: true,
+      partages: compteur.rows[0].partages,
+    });
+  } catch (error) {
+    return gererErreurServeur(res, 'Erreur enregistrement partage', error);
   }
 };
 
@@ -707,6 +809,7 @@ const obtenirCommentaires = async (req, res) => {
 module.exports = {
   obtenirProduits,
   soutenirProduit,
+  enregistrerPartageProduit,
   ajouterCommentaire,
   obtenirCommentaires,
   genererUrlsPresignees,

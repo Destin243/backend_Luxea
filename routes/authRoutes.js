@@ -7,6 +7,10 @@ const {
   verifierCodeReinitialisation,
   reinitialiserMotDePasse,
   moi,
+  modifierQuartierUtilisateur,
+  genererUrlPhotoProfilUtilisateur,
+  enregistrerPhotoProfilUtilisateur,
+  obtenirPhotoProfilUtilisateur,
 } = require("../controllers/authController");
 
 const protegerRoute = require("../middleware/authMiddleware");
@@ -61,6 +65,22 @@ router.post("/login", verifierCorpsRequete, connexion);
 
 // Profil de l'utilisateur connecté
 router.get("/moi", protegerRoute, moi);
+router.put("/moi/quartier", protegerRoute, verifierCorpsRequete, modifierQuartierUtilisateur);
+
+// Transfert et gestion de la photo de profil du compte.
+router.post(
+  "/moi/photo/presigned-url",
+  protegerRoute,
+  verifierCorpsRequete,
+  genererUrlPhotoProfilUtilisateur
+);
+router.put(
+  "/moi/photo",
+  protegerRoute,
+  verifierCorpsRequete,
+  enregistrerPhotoProfilUtilisateur
+);
+router.get("/moi/photo", protegerRoute, obtenirPhotoProfilUtilisateur);
 
 // Demande de réinitialisation du mot de passe
 router.post(
