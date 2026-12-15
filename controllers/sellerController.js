@@ -510,12 +510,30 @@ const SELECT_VENDEURS_ANNUAIRE = `
       NULLIF(u.profile_photo_url, ''),
       NULLIF(s.logo_url, '')
     ) AS profile_photo_url,
+    m.cover_photo_url,
     (SELECT COUNT(*)::int FROM seller_follows sf WHERE sf.seller_user_id = s.user_id) AS followers_count,
     (SELECT COUNT(*)::int FROM products p WHERE p.user_id = s.user_id) AS products_count,
     (SELECT COUNT(DISTINCT ps.user_id)::int
        FROM products p
        JOIN product_supports ps ON ps.product_id = p.id
       WHERE p.user_id = s.user_id) AS soutiens_count,
+    (SELECT MAX(p.created_at)
+       FROM products p
+      WHERE p.user_id = s.user_id) AS latest_product_at,
+    (SELECT COUNT(*)::int
+       FROM products p
+      WHERE p.user_id = s.user_id
+        AND p.created_at > COALESCE(
+          (SELECT v.last_seen_at
+             FROM seller_following_views v
+            WHERE v.follower_user_id = $1
+              AND v.seller_user_id = s.user_id),
+          (SELECT f.created_at
+             FROM seller_follows f
+            WHERE f.follower_user_id = $1
+              AND f.seller_user_id = s.user_id),
+          'infinity'::timestamptz
+        )) AS new_products_count,
     COALESCE(preview.miniatures, '[]'::json) AS miniatures,
     COALESCE(s.is_verified, FALSE) AS verified,
     (s.created_at >= NOW() - INTERVAL '30 days') AS nouveau,
@@ -551,8 +569,19 @@ const obtenirAnnuaireVendeurs = async (req, res) => {
   }
   const q = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 120) : "";
   const categorie = typeof req.query.categorie === "string" ? req.query.categorie.trim() : null;
-  const quartier = typeof req.query.quartier === "string" ? req.query.quartier.trim().slice(0, 160) : null;
+  const localisation = typeof req.query.localisation === "string"
+    ? req.query.localisation.trim().slice(0, 160)
+    : typeof req.query.quartier === "string"
+      ? req.query.quartier.trim().slice(0, 160)
+      : null;
   const verifies = req.query.verifie === "true";
+  const tri = typeof req.query.tri === "string" ? req.query.tri : "recent";
+  if (!["recent", "nouveau", "tendance"].includes(tri)) {
+    return res.status(400).json({
+      success: false,
+      message: "Le tri demandé est invalide.",
+    });
+  }
   const limit = Number.isInteger(Number(req.query.limit))
     ? Math.max(1, Math.min(30, Number(req.query.limit)))
     : 12;
@@ -560,33 +589,56 @@ const obtenirAnnuaireVendeurs = async (req, res) => {
     ? Math.max(0, Number(req.query.offset))
     : 0;
   const termesCategorie = {
-    Mode: "(mode|vêtement|vetement|fashion)",
-    Tech: "(tech|technolog|informatique|électronique|electronique)",
-    "Beauté": "(beauté|beaute|cosmétique|cosmetique|beauty)",
-    "Alimentation": "(alimentation|alimentaire|restaurant|food|cuisine)",
+    Mode: "(mode|vêtement|vetement|fashion|habillement)",
+    Tech: "(tech|technolog|informatique|électronique|electronique|numérique|numerique)",
+    "Beauté": "(beauté|beaute|cosmétique|cosmetique|beauty|soin|maquillage)",
+    Maison: "(maison|meuble|décoration|decoration|ameublement|mobilier)",
+    "Alimentation": "(alimentation|alimentaire|restaurant|food|cuisine|épicerie|epicerie)",
+    Sport: "(sport|fitness|football|gym|entraînement|entrainement)",
+    Accessoires: "(accessoire|bijou|bijoux|montre|sac|lunette|lunettes)",
   };
   const motif = categorie === "Autres"
-    ? "^(?!.*(mode|vêtement|vetement|fashion|tech|technolog|informatique|électronique|electronique|beauté|beaute|cosmétique|cosmetique|beauty|alimentation|alimentaire|restaurant|food|cuisine)).*$"
+    ? "^(?!.*(mode|vêtement|vetement|fashion|habillement|tech|technolog|informatique|électronique|electronique|numérique|numerique|beauté|beaute|cosmétique|cosmetique|beauty|soin|maquillage|maison|meuble|décoration|decoration|ameublement|mobilier|alimentation|alimentaire|restaurant|food|cuisine|épicerie|epicerie|sport|fitness|football|gym|entraînement|entrainement|accessoire|bijou|bijoux|montre|sac|lunette|lunettes)).*$"
     : termesCategorie[categorie] || null;
+  if (categorie && categorie !== "Autres" && !motif) {
+    return res.status(400).json({
+      success: false,
+      message: "La catégorie demandée n’est pas prise en charge.",
+    });
+  }
   try {
     const result = await pool.query(
       `${SELECT_VENDEURS_ANNUAIRE}
        WHERE s.user_id <> $1
          AND ($2::text = '' OR
-           CONCAT_WS(' ', u.nom, u.prenom, s.nom_boutique) ILIKE '%' || $2 || '%' OR
+           CONCAT_WS(' ', u.nom, u.prenom, s.nom_boutique, s.categorie, s.quartier, s.localisation) ILIKE '%' || $2 || '%' OR
            EXISTS (SELECT 1 FROM products p WHERE p.user_id = s.user_id AND p.description ILIKE '%' || $2 || '%'))
          AND ($3::text IS NULL OR COALESCE(s.categorie, '') ~* $3)
          AND (NOT $4::boolean OR s.is_verified = TRUE)
-         AND ($5::text IS NULL OR LOWER(COALESCE(s.quartier, '')) = LOWER($5))
-       ORDER BY (s.created_at >= NOW() - INTERVAL '30 days') DESC,
-                s.created_at DESC, s.id DESC
+         AND ($5::text IS NULL OR
+           COALESCE(s.quartier, '') ILIKE '%' || $5 || '%' OR
+           COALESCE(s.localisation, '') ILIKE '%' || $5 || '%')
+       ORDER BY
+         CASE WHEN $8::text = 'tendance' THEN (
+           SELECT COUNT(*) FROM products p
+           WHERE p.user_id = s.user_id
+             AND p.created_at >= NOW() - INTERVAL '30 days'
+         ) END DESC NULLS LAST,
+         CASE WHEN $8::text = 'tendance' THEN (
+           SELECT COUNT(*) FROM seller_follows sf
+           WHERE sf.seller_user_id = s.user_id
+         ) END DESC NULLS LAST,
+         CASE WHEN $8::text = 'nouveau' THEN s.created_at END DESC NULLS LAST,
+         CASE WHEN $8::text = 'recent' THEN (s.created_at >= NOW() - INTERVAL '30 days') END DESC NULLS LAST,
+         s.created_at DESC, s.id DESC
        LIMIT $6 OFFSET $7`,
-      [userId, q, motif, verifies, quartier || null, limit + 1, offset]
+      [userId, q, motif, verifies, localisation || null, limit + 1, offset, tri]
     );
     const hasMore = result.rows.length > limit;
     const vendeurs = (hasMore ? result.rows.slice(0, limit) : result.rows).map((vendeur) => ({
       ...vendeur,
       profile_photo_url: urlPubliquePhotoProfil(vendeur.profile_photo_url),
+      cover_photo_url: urlPubliquePhotoProfil(vendeur.cover_photo_url),
     }));
     return res.status(200).json({
       success: true,
@@ -594,9 +646,72 @@ const obtenirAnnuaireVendeurs = async (req, res) => {
       has_more: hasMore,
       limit,
       offset,
+      tri,
     });
   } catch (error) {
     return repondreErreurServeur(res, "Erreur récupération annuaire vendeurs", error);
+  }
+};
+
+const obtenirCampagnesDecouverteActives = async (req, res) => {
+  const userId = obtenirUserId(req);
+  if (userId === null) {
+    return res.status(401).json({
+      success: false,
+      message: "Authentification invalide.",
+    });
+  }
+
+  const limite = Number.isInteger(Number(req.query.limit))
+    ? Math.max(1, Math.min(10, Number(req.query.limit)))
+    : 5;
+
+  try {
+    const result = await pool.query(
+      `SELECT
+         c.id,
+         c.title,
+         c.subtitle,
+         c.image_url,
+         c.starts_at,
+         c.ends_at,
+         c.placement_position,
+         s.user_id,
+         s.nom_boutique,
+         s.categorie,
+         s.quartier,
+         s.localisation,
+         COALESCE(NULLIF(m.profile_photo_url, ''), NULLIF(u.profile_photo_url, ''), NULLIF(s.logo_url, '')) AS profile_photo_url,
+         m.cover_photo_url,
+         EXISTS (
+           SELECT 1 FROM seller_follows sf
+           WHERE sf.follower_user_id = $1 AND sf.seller_user_id = s.user_id
+         ) AS following
+       FROM seller_discovery_campaigns c
+       JOIN seller_profiles s ON s.user_id = c.seller_user_id
+       JOIN users u ON u.id = s.user_id
+       LEFT JOIN seller_profile_media m ON m.seller_profile_id = s.id
+       WHERE c.is_active = TRUE
+         AND c.starts_at <= NOW()
+         AND c.ends_at > NOW()
+         AND s.user_id <> $1
+       ORDER BY c.placement_position ASC, c.starts_at DESC, c.id DESC
+       LIMIT $2`,
+      [userId, limite]
+    );
+    const campagnes = result.rows.map((campagne) => ({
+      ...campagne,
+      image_url: urlPubliquePhotoProfil(campagne.image_url),
+      profile_photo_url: urlPubliquePhotoProfil(campagne.profile_photo_url),
+      cover_photo_url: urlPubliquePhotoProfil(campagne.cover_photo_url),
+    }));
+    return res.status(200).json({ success: true, campagnes });
+  } catch (error) {
+    return repondreErreurServeur(
+      res,
+      "Erreur récupération des campagnes de découverte",
+      error
+    );
   }
 };
 
@@ -860,6 +975,8 @@ const obtenirVendeursSuivis = async (req, res) => {
         )).rows.map((vendeur) => ({
           ...vendeur,
           profile_photo_url: urlPubliquePhotoProfil(vendeur.profile_photo_url),
+          cover_photo_url: urlPubliquePhotoProfil(vendeur.cover_photo_url),
+          has_new_posts: Number(vendeur.new_products_count) > 0,
         }));
     return res.status(200).json({
       success: true,
@@ -868,6 +985,48 @@ const obtenirVendeursSuivis = async (req, res) => {
     });
   } catch (error) {
     return repondreErreurServeur(res, "Erreur récupération vendeurs suivis", error);
+  }
+};
+
+const marquerActiviteSuivieCommeVue = async (req, res) => {
+  const followerId = obtenirUserId(req);
+  const sellerId = validerUserIdVendeur(req);
+  if (followerId === null || sellerId === null) {
+    return res.status(400).json({
+      success: false,
+      message: "Identifiant invalide.",
+    });
+  }
+
+  try {
+    const result = await pool.query(
+      `INSERT INTO seller_following_views (follower_user_id, seller_user_id, last_seen_at)
+       SELECT $1, $2, NOW()
+       WHERE EXISTS (
+         SELECT 1 FROM seller_follows
+         WHERE follower_user_id = $1 AND seller_user_id = $2
+       )
+       ON CONFLICT (follower_user_id, seller_user_id)
+       DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at
+       RETURNING last_seen_at`,
+      [followerId, sellerId]
+    );
+    if (result.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "Cette boutique ne fait pas partie de vos suivis.",
+      });
+    }
+    return res.status(200).json({
+      success: true,
+      last_seen_at: result.rows[0].last_seen_at,
+    });
+  } catch (error) {
+    return repondreErreurServeur(
+      res,
+      "Erreur enregistrement de l’activité consultée",
+      error
+    );
   }
 };
 
@@ -1103,6 +1262,7 @@ module.exports = {
   obtenirBoutiquePublique,
   obtenirAvisVendeur,
   obtenirAnnuaireVendeurs,
+  obtenirCampagnesDecouverteActives,
   modifierProfilAnnuaireVendeur,
   genererUrlsPhotosProfil,
   enregistrerPhotosProfil,
@@ -1110,5 +1270,6 @@ module.exports = {
   obtenirEtatSuiviVendeur,
   modifierSuiviVendeur,
   obtenirVendeursSuivis,
+  marquerActiviteSuivieCommeVue,
   obtenirProduitsVendeur,
 };

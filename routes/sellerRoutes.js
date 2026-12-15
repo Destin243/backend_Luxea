@@ -6,6 +6,7 @@ const {
   modifierProfilBoutique,
   modifierProfilAnnuaireVendeur,
   obtenirAnnuaireVendeurs,
+  obtenirCampagnesDecouverteActives,
   obtenirBoutiquePublique,
   obtenirAvisVendeur,
   genererUrlsPhotosProfil,
@@ -14,6 +15,7 @@ const {
   obtenirEtatSuiviVendeur,
   modifierSuiviVendeur,
   obtenirVendeursSuivis,
+  marquerActiviteSuivieCommeVue,
   obtenirProduitsVendeur,
 } = require("../controllers/sellerController");
 
@@ -64,6 +66,11 @@ router.get(
 router.patch("/me/profile", protegerRoute, verifierCorpsRequete, modifierProfilBoutique);
 router.patch("/me/directory-profile", protegerRoute, verifierCorpsRequete, modifierProfilAnnuaireVendeur);
 router.get("/directory", protegerRoute, obtenirAnnuaireVendeurs);
+router.get(
+  "/discovery/campaigns",
+  protegerRoute,
+  obtenirCampagnesDecouverteActives
+);
 
 // Générer des URL temporaires pour envoyer les photos directement à R2.
 router.post(
@@ -82,6 +89,11 @@ router.put(
 );
 
 router.get("/following", protegerRoute, obtenirVendeursSuivis);
+router.post(
+  "/following/:userId/seen",
+  protegerRoute,
+  marquerActiviteSuivieCommeVue
+);
 router.get("/:userId/follow", protegerRoute, obtenirEtatSuiviVendeur);
 router.put("/:userId/follow", protegerRoute, modifierSuiviVendeur);
 router.delete("/:userId/follow", protegerRoute, modifierSuiviVendeur);

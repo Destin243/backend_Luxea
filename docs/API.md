@@ -46,13 +46,15 @@ Le mot de passe doit contenir entre 8 et 128 caractères, au moins une lettre et
 | `GET /me` | Oui | Aucun | `200`, `estVendeur`, `boutique` (ou `null`), compteurs de produits et de suivis |
 | `PATCH /me/profile` | Oui, propriétaire | Champs parmi `nom_boutique`, `categorie`, `localisation`, `telephone`, `description` | `200`, boutique mise à jour |
 | `PATCH /me/directory-profile` | Oui, vendeur | `categorie` et/ou `quartier` (facultatifs; `null` ou vide efface le champ) | `200`, boutique mise à jour |
-| `GET /directory` | Oui | `q`, `categorie` (`Mode`, `Tech`, `Beauté`, `Alimentation`, `Autres`), `verifie=true`, `quartier`, `limit` (1–30), `offset` | `200`, `vendeurs`, `has_more` |
+| `GET /directory` | Oui | `q`, `categorie` (`Mode`, `Tech`, `Beauté`, `Maison`, `Alimentation`, `Sport`, `Accessoires`, `Autres`), `verifie=true`, `localisation` (ou `quartier`), `tri` (`recent`, `nouveau`, `tendance`), `limit` (1–30), `offset` | `200`, boutiques avec couverture, miniatures, compteurs et statut de suivi, `has_more` |
+| `GET /discovery/campaigns` | Oui | `limit` (1–10) | `200`, campagnes actives et leurs boutiques |
 | `POST /me/profile-images/presigned-urls` | Oui, vendeur | `images`: `{ "type": "profile" ou "cover", "contentType": "image/jpeg" }` | `200`, `urls` temporaires de transfert vers R2 |
 | `PUT /me/profile-images` | Oui, vendeur | `images`: `{ "type": "profile" ou "cover", "key": "..." }` | `200`, URL des photos enregistrées |
 | `GET /:userId` | Non | Aucun | `200`, vitrine publique avec compteurs et URL de photos |
 | `GET /:userId/reviews` | Non | `limit` (1–50), `offset` | `200`, `note_moyenne`, `nombre_avis`, `avis` |
 | `GET /:userId/photos` | Non | Aucun | `200`, toutes les photos publiées, avec `total_photos` et `total_publications` |
-| `GET /following` | Oui | Aucun | `200`, `vendeur_ids` et fiches `vendeurs` suivies par l’utilisateur |
+| `GET /following` | Oui | Aucun | `200`, `vendeur_ids` et fiches `vendeurs` suivies; chaque fiche inclut `latest_product_at`, `new_products_count` et `has_new_posts` |
+| `POST /following/:userId/seen` | Oui, doit suivre la boutique | Aucun | `200`, date de dernière consultation enregistrée |
 | `GET /:userId/follow` | Oui | Aucun | `200`, `following` et `followers_count` |
 | `PUT /:userId/follow` | Oui | Aucun | `200`, suit le vendeur |
 | `DELETE /:userId/follow` | Oui | Aucun | `200`, arrête le suivi |
@@ -123,6 +125,16 @@ La migration `20261130_message_attachments_receipts_presence.sql` ajoute les cha
 
 ### Annuaire des vendeurs
 
-`GET /api/seller/directory` ne lit que les boutiques réellement présentes dans `seller_profiles`, jointes à leur compte utilisateur; aucun résultat de démonstration n’est ajouté. La recherche couvre le nom, la boutique et les descriptions des produits. La pagination renvoie 12 résultats par défaut (30 maximum), avec les nombres de produits et de soutiens, trois miniatures, l’état de suivi et le badge `nouveau` calculé sur les 30 derniers jours. `is_verified` est ajouté avec la valeur `FALSE` pour les boutiques existantes; seules les boutiques vérifiées par un processus de confiance peuvent ensuite être marquées.
+`GET /api/seller/directory` ne lit que les boutiques réellement présentes dans `seller_profiles`, jointes à leur compte utilisateur; aucun résultat de démonstration n’est ajouté. La recherche couvre le nom, la boutique, la catégorie, la localisation et les descriptions des produits. `localisation` accepte une recherche partielle dans le quartier et la localisation enregistrés; `quartier` reste accepté pour compatibilité. Le tri `tendance` privilégie le nombre réel de produits publiés dans les 30 derniers jours, puis les abonnés. La pagination renvoie 12 résultats par défaut (30 maximum), avec les compteurs, les URLs de logo et couverture, trois miniatures, l’état de suivi et le badge `nouveau` calculé sur les 30 derniers jours. `is_verified` est ajouté avec la valeur `FALSE` pour les boutiques existantes; seules les boutiques vérifiées par un processus de confiance peuvent ensuite être marquées.
 
-`quartier` sur `seller_profiles` et `users` est facultatif. Le vendeur peut modifier sa catégorie et son quartier avec `PATCH /api/seller/me/directory-profile`; le membre peut enregistrer son propre quartier avec `PUT /api/auth/moi/quartier`. Le filtre `quartier` correspond au quartier enregistré et n’utilise pas la géolocalisation.
+`quartier` sur `seller_profiles` et `users` est facultatif. Le vendeur peut modifier sa catégorie et son quartier avec `PATCH /api/seller/me/directory-profile`; le membre peut enregistrer son propre quartier avec `PUT /api/auth/moi/quartier`. Le filtre de localisation utilise uniquement les informations enregistrées et ne demande pas la géolocalisation.
+
+`GET /api/seller/following` calcule les nouveaux produits depuis la dernière consultation de chaque boutique, ou depuis la date de suivi si l’utilisateur ne l’a pas encore consultée. `POST /api/seller/following/:userId/seen` remet cet indicateur à jour. La migration `20261215_seller_discovery.sql` crée les marqueurs de consultation et les campagnes de découverte.
+
+`GET /api/seller/discovery/campaigns` ne renvoie que les campagnes actives dont la période de diffusion est en cours. L’activation et la gestion de ces campagnes restent réservées au processus d’administration; aucune route d’administration n’est exposée par cette API.
+
+### Exécution automatique des migrations
+
+Au démarrage, `server.js` exécute `services/migrationRunner.js` avant d’ouvrir le port HTTP. Lors de la première initialisation, le lanceur vérifie les éléments essentiels du schéma historique, puis enregistre les migrations antérieures ou égales à `20261215_remove_user_profile_field.sql` comme baseline sans les réexécuter. Il applique ensuite, dans l’ordre, les migrations ajoutées après ce baseline. Chaque migration est exécutée avec une transaction, un verrou PostgreSQL évite les exécutions concurrentes pendant les déploiements, et une empreinte empêche de modifier une migration déjà appliquée. Si le baseline ne correspond pas à la base, ou si une migration échoue, le serveur ne démarre pas.
+
+Les nouvelles migrations doivent utiliser un nom triable après le baseline, par exemple `20261216_description.sql`, et contenir `BEGIN;` au début et `COMMIT;` à la fin. Le rôle PostgreSQL de `DATABASE_URL` doit pouvoir créer et modifier les tables et index nécessaires.

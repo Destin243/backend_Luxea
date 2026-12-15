@@ -6,6 +6,7 @@ const rateLimit = require("express-rate-limit");
 const path = require("path");
 
 const pool = require("./config/database");
+const lancerMigrations = require("./services/migrationRunner");
 
 const authRoutes = require("./routes/authRoutes");
 const protegerRoute = require("./middleware/authMiddleware");
@@ -124,9 +125,18 @@ app.use((err, req, res, next) => {
   });
 });
 
-// Démarrage du serveur.
-app.listen(PORT, () => {
-  console.log(
-    `Serveur démarré sur le port ${PORT} (${NODE_ENV})`
-  );
-});
+// Appliquer les migrations avant d’accepter les requêtes.
+const demarrerServeur = async () => {
+  try {
+    await lancerMigrations(pool);
+    app.listen(PORT, () => {
+      console.log(`Serveur démarré sur le port ${PORT} (${NODE_ENV})`);
+    });
+  } catch (error) {
+    console.error("Démarrage annulé : les migrations n’ont pas abouti.", error);
+    await pool.end().catch(() => {});
+    process.exitCode = 1;
+  }
+};
+
+demarrerServeur();
