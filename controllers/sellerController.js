@@ -326,7 +326,11 @@ const obtenirMaBoutique = async (req, res) => {
         s.logo_url,
         s.localisation,
         s.created_at,
-        COALESCE(u.profile_photo_url, m.profile_photo_url, s.logo_url) AS profile_photo_url,
+        COALESCE(
+                NULLIF(u.profile_photo_url, ''),
+                NULLIF(m.profile_photo_url, ''),
+                NULLIF(s.logo_url, '')
+              ) AS profile_photo_url,
         m.cover_photo_url,
         (SELECT COUNT(*)::int FROM seller_follows sf WHERE sf.seller_user_id = s.user_id) AS followers_count,
         (SELECT COUNT(*)::int FROM seller_follows sf WHERE sf.follower_user_id = s.user_id) AS following_count,
@@ -351,6 +355,7 @@ const obtenirMaBoutique = async (req, res) => {
     const boutique = {
       ...result.rows[0],
       profile_photo_url: urlPubliquePhotoProfil(result.rows[0].profile_photo_url),
+      cover_photo_url: urlPubliquePhotoProfil(result.rows[0].cover_photo_url),
     };
     return res.status(200).json({
       success: true,
@@ -500,8 +505,11 @@ const SELECT_VENDEURS_ANNUAIRE = `
     s.created_at,
     u.nom,
     u.prenom,
-    u.universite,
-    COALESCE(m.profile_photo_url, u.profile_photo_url, s.logo_url) AS profile_photo_url,
+    COALESCE(
+      NULLIF(m.profile_photo_url, ''),
+      NULLIF(u.profile_photo_url, ''),
+      NULLIF(s.logo_url, '')
+    ) AS profile_photo_url,
     (SELECT COUNT(*)::int FROM seller_follows sf WHERE sf.seller_user_id = s.user_id) AS followers_count,
     (SELECT COUNT(*)::int FROM products p WHERE p.user_id = s.user_id) AS products_count,
     (SELECT COUNT(DISTINCT ps.user_id)::int
@@ -576,7 +584,10 @@ const obtenirAnnuaireVendeurs = async (req, res) => {
       [userId, q, motif, verifies, quartier || null, limit + 1, offset]
     );
     const hasMore = result.rows.length > limit;
-    const vendeurs = hasMore ? result.rows.slice(0, limit) : result.rows;
+    const vendeurs = (hasMore ? result.rows.slice(0, limit) : result.rows).map((vendeur) => ({
+      ...vendeur,
+      profile_photo_url: urlPubliquePhotoProfil(vendeur.profile_photo_url),
+    }));
     return res.status(200).json({
       success: true,
       vendeurs,
@@ -604,12 +615,16 @@ const obtenirBoutiquePublique = async (req, res) => {
       `SELECT s.id, s.user_id, s.nom_boutique, s.categorie, s.quartier,
               s.is_verified, s.description, s.telephone,
               s.logo_url, s.localisation, s.created_at,
-              COALESCE(u.profile_photo_url, m.profile_photo_url, s.logo_url) AS profile_photo_url,
+              COALESCE(
+                NULLIF(u.profile_photo_url, ''),
+                NULLIF(m.profile_photo_url, ''),
+                NULLIF(s.logo_url, '')
+              ) AS profile_photo_url,
               m.cover_photo_url,
               (SELECT COUNT(*)::int FROM seller_follows sf WHERE sf.seller_user_id = s.user_id) AS followers_count,
               (SELECT COUNT(*)::int FROM seller_follows sf WHERE sf.follower_user_id = s.user_id) AS following_count,
               (SELECT COUNT(*)::int FROM products p WHERE p.user_id = s.user_id) AS products_count,
-              u.nom, u.prenom, u.universite
+              u.nom, u.prenom
        FROM seller_profiles s
        JOIN users u ON u.id = s.user_id
        LEFT JOIN seller_profile_media m ON m.seller_profile_id = s.id
@@ -624,6 +639,7 @@ const obtenirBoutiquePublique = async (req, res) => {
     const boutique = {
       ...result.rows[0],
       profile_photo_url: urlPubliquePhotoProfil(result.rows[0].profile_photo_url),
+      cover_photo_url: urlPubliquePhotoProfil(result.rows[0].cover_photo_url),
     };
     return res.status(200).json({ success: true, boutique });
   } catch (error) {
@@ -660,11 +676,18 @@ const obtenirAvisVendeur = async (req, res) => {
         [Number(userId)]
       ),
       pool.query(
-        `SELECT r.id, r.seller_user_id, r.reviewer_user_id,
-                r.note, r.commentaire, r.created_at,
-                u.nom, u.prenom, u.profile_photo_url
+        `SELECT r.id, r.note, r.commentaire, r.created_at,
+                u.nom, u.prenom,
+                COALESCE(
+                  NULLIF(u.profile_photo_url, ''),
+                  NULLIF(reviewer_media.profile_photo_url, ''),
+                  NULLIF(reviewer_seller.logo_url, '')
+                ) AS profile_photo_url
          FROM seller_reviews r
          JOIN users u ON u.id = r.reviewer_user_id
+         LEFT JOIN seller_profiles reviewer_seller ON reviewer_seller.user_id = u.id
+         LEFT JOIN seller_profile_media reviewer_media
+           ON reviewer_media.seller_profile_id = reviewer_seller.id
          WHERE r.seller_user_id = $1
          ORDER BY r.created_at DESC, r.id DESC
          LIMIT $2 OFFSET $3`,
@@ -678,7 +701,10 @@ const obtenirAvisVendeur = async (req, res) => {
       success: true,
       note_moyenne: statistiques.rows[0].note_moyenne,
       nombre_avis: statistiques.rows[0].nombre_avis,
-      avis: avis.rows,
+      avis: avis.rows.map((review) => ({
+        ...review,
+        profile_photo_url: urlPubliquePhotoProfil(review.profile_photo_url),
+      })),
       limit: limite,
       offset,
     });
@@ -831,7 +857,10 @@ const obtenirVendeursSuivis = async (req, res) => {
            WHERE s.user_id = ANY($2::int[])
            ORDER BY ARRAY_POSITION($2::int[], s.user_id)`,
           [userId, vendeurIds]
-        )).rows;
+        )).rows.map((vendeur) => ({
+          ...vendeur,
+          profile_photo_url: urlPubliquePhotoProfil(vendeur.profile_photo_url),
+        }));
     return res.status(200).json({
       success: true,
       vendeur_ids: vendeurIds,
@@ -1012,8 +1041,11 @@ const obtenirProduitsVendeur = async (req, res) => {
          ) AS a_soutenu,
          u.nom,
          u.prenom,
-         u.universite,
-         COALESCE(u.profile_photo_url, m.profile_photo_url, s.logo_url) AS profile_photo_url,
+         COALESCE(
+                NULLIF(u.profile_photo_url, ''),
+                NULLIF(m.profile_photo_url, ''),
+                NULLIF(s.logo_url, '')
+              ) AS profile_photo_url,
          s.nom_boutique,
          s.logo_url,
          s.localisation,

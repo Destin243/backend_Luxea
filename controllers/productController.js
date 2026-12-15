@@ -774,12 +774,21 @@ const obtenirCommentaires = async (req, res) => {
         pc.commentaire,
         pc.created_at,
         u.nom,
-        u.prenom
+        u.prenom,
+        COALESCE(
+          NULLIF(u.profile_photo_url, ''),
+          NULLIF(seller_media.profile_photo_url, ''),
+          NULLIF(s.logo_url, '')
+        ) AS profile_photo_url
 
       FROM product_comments pc
 
       INNER JOIN users u
         ON pc.user_id = u.id
+      LEFT JOIN seller_profiles s
+        ON s.user_id = pc.user_id
+      LEFT JOIN seller_profile_media seller_media
+        ON seller_media.seller_profile_id = s.id
 
       WHERE pc.product_id = $1
 
@@ -790,7 +799,10 @@ const obtenirCommentaires = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      commentaires: result.rows,
+      commentaires: result.rows.map((commentaire) => ({
+        ...commentaire,
+        profile_photo_url: urlPubliquePhoto(commentaire.profile_photo_url),
+      })),
     });
 
   } catch (error) {

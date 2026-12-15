@@ -6,6 +6,14 @@ const {
 } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const r2 = require('../config/r2');
+const PUBLIC_URL = process.env.R2_PUBLIC_URL?.replace(/\/+$/, '');
+
+const urlPubliquePhoto = (url) => {
+  if (typeof url !== 'string' || !url.trim()) return null;
+  const valeur = url.trim();
+  if (/^https?:\/\//i.test(valeur)) return valeur;
+  return PUBLIC_URL ? `${PUBLIC_URL}/${valeur.replace(/^\/+/, '')}` : null;
+};
 
 const FORMATS_PHOTO_MESSAGE = {
   'image/jpeg': 'jpg',
@@ -90,7 +98,14 @@ const obtenirConversations = async (req, res) => {
         CASE WHEN c.user1_id = $1 THEN c.user2_id ELSE c.user1_id END AS autre_user_id,
         u.nom,
         u.prenom,
-        u.profile_photo_url,
+        COALESCE(
+          NULLIF(u.profile_photo_url, ''),
+          NULLIF(seller_media.profile_photo_url, ''),
+          NULLIF(s.logo_url, '')
+        ) AS profile_photo_url,
+        EXISTS (
+          SELECT 1 FROM seller_profiles s WHERE s.user_id = u.id
+        ) AS is_seller,
         u.last_seen_at,
         COALESCE(u.last_seen_at >= NOW() - INTERVAL '2 minutes', FALSE) AS is_online,
         COALESCE(
@@ -114,6 +129,8 @@ const obtenirConversations = async (req, res) => {
       JOIN users u ON u.id = CASE
         WHEN c.user1_id = $1 THEN c.user2_id ELSE c.user1_id
       END
+      LEFT JOIN seller_profiles s ON s.user_id = u.id
+      LEFT JOIN seller_profile_media seller_media ON seller_media.seller_profile_id = s.id
       LEFT JOIN LATERAL (
         SELECT m.contenu, m.created_at, m.sender_id, m.image_url, m.produit_id
         FROM messages m
@@ -129,7 +146,10 @@ const obtenirConversations = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      conversations: result.rows,
+      conversations: result.rows.map((conversation) => ({
+        ...conversation,
+        profile_photo_url: urlPubliquePhoto(conversation.profile_photo_url),
+      })),
     });
 
   } catch (error) {

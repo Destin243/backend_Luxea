@@ -109,6 +109,8 @@ Toutes ces routes demandent un jeton JWT.
 
 Seuls les participants peuvent accéder aux routes d’un fil. La liste conserve les champs historiques et renvoie aussi `profile_photo_url`, `dernier_sender_id`, `last_seen_at` et `is_online`. L’activité est mise à jour lors du chargement de la liste ou d’un fil; `is_online` signifie une activité dans les deux dernières minutes. Les messages renvoient `type`, `image_url`, `produit_id`, `delivered_at`, `read_at`, `status` et, si présent, un objet `produit` avec sa description et sa première image. Le `GET` historique garde son comportement historique et marque les messages entrants comme reçus et lus.
 
+Chaque élément de `GET /api/messages/` fournit aussi `autre_user_id` et `is_seller`. L’application utilise ces champs pour ouvrir la vitrine publique du contact lorsqu’il est vendeur.
+
 Pour une photo, l’API crée une URL R2 limitée à l’utilisateur et à la conversation. Le client fait un `PUT` direct vers `uploadUrl`, puis confirme la clé avec la route `/photos`; seuls JPEG, PNG et WebP jusqu’à 10 Mo sont acceptés.
 
 La migration `20261130_message_attachments_receipts_presence.sql` ajoute les champs de pièces jointes, accusés et présence, sans supprimer ni renommer les colonnes existantes (`contenu`, `lu`).
