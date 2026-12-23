@@ -1,3 +1,5 @@
+BEGIN;
+
 CREATE TABLE IF NOT EXISTS notification_preferences (
   user_id BIGINT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   new_messages BOOLEAN NOT NULL DEFAULT TRUE,
@@ -23,3 +25,5 @@ CREATE TABLE IF NOT EXISTS in_app_notifications (
 );
 CREATE INDEX IF NOT EXISTS in_app_notifications_recipient_created_idx
   ON in_app_notifications(recipient_user_id, created_at DESC);
+
+COMMIT;
