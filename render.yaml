@@ -31,7 +31,7 @@ services:
       - key: FIREBASE_SERVICE_ACCOUNT_JSON
         sync: false
 
-          - type: web
+  - type: web
     name: luxea-api-eu
     region: frankfurt
     runtime: node
