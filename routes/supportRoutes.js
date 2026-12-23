@@ -1,0 +1,14 @@
+const express=require('express');
+const rateLimit=require('express-rate-limit');
+const protegerRoute=require('../middleware/authMiddleware');
+const protegerModerateur=require('../middleware/sellerModeratorMiddleware');
+const controller=require('../controllers/supportController');
+const router=express.Router();
+router.use(protegerRoute);
+const limiterTicket=rateLimit({windowMs:60*60*1000,limit:5,standardHeaders:'draft-8',legacyHeaders:false,message:{success:false,message:'Trop de demandes d’assistance. Réessaie plus tard.'}});
+router.post('/tickets',limiterTicket,controller.creerTicket);
+router.get('/tickets',controller.listerMesTickets);
+router.get('/tickets/:id',controller.obtenirMonTicket);
+router.get('/moderation/tickets',protegerModerateur,controller.listerTicketsEnAttente);
+router.patch('/moderation/tickets/:id',protegerModerateur,controller.traiterTicket);
+module.exports=router;

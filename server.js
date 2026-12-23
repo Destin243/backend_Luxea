@@ -13,6 +13,12 @@ const protegerRoute = require("./middleware/authMiddleware");
 const sellerRoutes = require("./routes/sellerRoutes");
 const productRoutes = require("./routes/productRoutes");
 const messageRoutes = require("./routes/messageRoutes");
+const privacyRoutes = require("./routes/privacyRoutes");
+const notificationRoutes = require("./routes/notificationRoutes");
+const supportRoutes = require('./routes/supportRoutes');
+const legalRoutes = require('./routes/legalRoutes');
+const { nettoyerUploadsExpires } = require("./services/sellerOnboarding");
+const { supprimerComptesExpires } = require('./controllers/accountLifecycleController');
 
 const app = express();
 
@@ -62,6 +68,10 @@ app.use("/api/auth", authRoutes);
 app.use("/api/seller", sellerRoutes);
 app.use("/api/products", productRoutes);
 app.use("/api/messages", messageRoutes);
+app.use("/api/privacy", privacyRoutes);
+app.use("/api/notifications", notificationRoutes);
+app.use('/api/support', supportRoutes);
+app.use('/api/legal', legalRoutes);
 
 // Route publique de santé.
 app.get("/", (req, res) => {
@@ -129,6 +139,20 @@ app.use((err, req, res, next) => {
 const demarrerServeur = async () => {
   try {
     await lancerMigrations(pool);
+    const nettoyageOnboarding = setInterval(() => {
+      nettoyerUploadsExpires().catch((error) => {
+        console.error("Nettoyage des images temporaires vendeur échoué :", error.message);
+      });
+    }, 60 * 60 * 1000);
+    nettoyageOnboarding.unref();
+    nettoyerUploadsExpires().catch((error) => {
+      console.error("Nettoyage des images temporaires vendeur échoué :", error.message);
+    });
+    const nettoyageComptes = setInterval(() => {
+      supprimerComptesExpires().catch((error) => console.error('Suppression programmée de comptes échouée :', error.message));
+    }, 60 * 60 * 1000);
+    nettoyageComptes.unref();
+    supprimerComptesExpires().catch((error) => console.error('Suppression programmée de comptes échouée :', error.message));
     app.listen(PORT, () => {
       console.log(`Serveur démarré sur le port ${PORT} (${NODE_ENV})`);
     });

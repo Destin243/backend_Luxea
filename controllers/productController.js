@@ -12,6 +12,20 @@ const r2 = require('../config/r2');
 
 const BUCKET_NAME = process.env.R2_BUCKET_NAME;
 const PUBLIC_URL = process.env.R2_PUBLIC_URL?.replace(/\/+$/, '');
+const { signalerNotificationInterne } = require('../services/notificationService');
+
+const interactionVendeurAutorisee = async (actorId, sellerId) => {
+  const result = await pool.query(
+    `SELECT s.availability_status, s.interaction_visibility,
+       EXISTS(SELECT 1 FROM seller_follows f WHERE f.follower_user_id=$1 AND f.seller_user_id=$2) AS follower
+     FROM seller_profiles s WHERE s.user_id=$2 AND COALESCE(s.moderation_status,'legacy') IN ('legacy','approved')`,
+    [actorId, sellerId]
+  );
+  if (!result.rowCount) return true;
+  const { availability_status, interaction_visibility, follower } = result.rows[0];
+  return availability_status !== 'unavailable' && interaction_visibility !== 'nobody' &&
+    (interaction_visibility !== 'followers' || follower);
+};
 
 const urlPubliquePhoto = (url) => {
   if (typeof url !== 'string' || !url.trim()) return null;
@@ -302,6 +316,15 @@ const finaliserPublication = async (req, res) => {
 
     await client.query("COMMIT");
 
+    pool.query('SELECT follower_user_id FROM seller_follows WHERE seller_user_id = $1', [userId])
+      .then(({ rows }) => rows.forEach(({ follower_user_id }) => signalerNotificationInterne({
+        recipientId: Number(follower_user_id), actorId: userId,
+        type: 'new_publication', entityId: Number(produitId),
+        dedupeKey: `publication:${produitId}:${follower_user_id}`,
+        metadata: { product_id: Number(produitId), seller_user_id: userId },
+      })))
+      .catch(() => {});
+
     return res.status(201).json({
       success: true,
       message: "Publication créée avec succès.",
@@ -361,6 +384,7 @@ const obtenirProduits = async (req, res) => {
           SELECT COUNT(*)::int
           FROM product_comments pc
           WHERE pc.product_id = p.id
+            AND COALESCE((SELECT pp.comments_enabled FROM privacy_preferences pp WHERE pp.user_id = p.user_id), TRUE)
         ) AS commentaires,
 
         (
@@ -376,12 +400,12 @@ const obtenirProduits = async (req, res) => {
             AND ps_me.user_id = $3
         ) AS a_soutenu,
 
-        u.nom,
-        u.prenom,
+        CASE WHEN COALESCE(owner_privacy.show_name, TRUE) THEN u.nom ELSE 'Utilisateur' END AS nom,
+        CASE WHEN COALESCE(owner_privacy.show_name, TRUE) THEN u.prenom ELSE NULL END AS prenom,
 
         s.nom_boutique,
         s.logo_url,
-        COALESCE(u.profile_photo_url, m.profile_photo_url, s.logo_url) AS profile_photo_url,
+        COALESCE(NULLIF(m.profile_photo_url, ''), NULLIF(s.logo_url, '')) AS profile_photo_url,
         s.localisation,
 
         COALESCE(
@@ -409,12 +433,14 @@ const obtenirProduits = async (req, res) => {
 
       LEFT JOIN seller_profile_media m
         ON m.seller_profile_id = s.id
+      LEFT JOIN privacy_preferences owner_privacy ON owner_privacy.user_id = p.user_id
 
       GROUP BY
         p.id,
         u.id,
         s.id,
-        m.profile_photo_url
+        m.profile_photo_url,
+        owner_privacy.show_name
 
       ORDER BY p.created_at DESC, p.id DESC
       LIMIT $1 OFFSET $2
@@ -488,7 +514,7 @@ const soutenirProduit = async (req, res) => {
     // changements de soutien portant sur cette publication.
     const produit = await client.query(
       `
-      SELECT id
+      SELECT id, user_id
       FROM products
       WHERE id = $1
       FOR UPDATE
@@ -517,6 +543,23 @@ const soutenirProduit = async (req, res) => {
       [productId, userId]
     );
 
+    const relationBloquee = await client.query(
+      `SELECT EXISTS (
+         SELECT 1 FROM blocked_users
+         WHERE (blocker_user_id = $1 AND blocked_user_id = $2)
+            OR (blocker_user_id = $2 AND blocked_user_id = $1)
+       ) AS blocked`,
+      [userId, produit.rows[0].user_id]
+    );
+    if (relationBloquee.rows[0]?.blocked && soutien.rows.length === 0) {
+      await client.query('ROLLBACK');
+      transactionCommencee = false;
+      return res.status(403).json({
+        success: false,
+        message: 'Cette interaction n’est pas autorisée.',
+      });
+    }
+
     let aSoutenu;
 
     if (soutien.rows.length > 0) {
@@ -532,6 +575,11 @@ const soutenirProduit = async (req, res) => {
       aSoutenu = false;
 
     } else {
+      if (!await interactionVendeurAutorisee(userId, Number(produit.rows[0].user_id))) {
+        await client.query('ROLLBACK');
+        transactionCommencee = false;
+        return res.status(403).json({ success: false, message: 'Ce vendeur limite actuellement les interactions.' });
+      }
       await client.query(
         `
         INSERT INTO product_supports (product_id, user_id)
@@ -555,6 +603,10 @@ const soutenirProduit = async (req, res) => {
     await client.query('COMMIT');
     transactionCommencee = false;
 
+    if (aSoutenu) {
+      signalerNotificationInterne({ recipientId: Number(produit.rows[0].user_id), actorId: userId,
+        type: 'support', entityId: productId, metadata: { product_id: productId }, dedupeKey: `support:${productId}:${userId}:${crypto.randomUUID()}` });
+    }
     return res.status(200).json({
       success: true,
       message: aSoutenu
@@ -688,12 +740,19 @@ const ajouterCommentaire = async (req, res) => {
 
     const produit = await pool.query(
       `
-      SELECT id
-      FROM products
-      WHERE id = $1
+      SELECT p.id, p.user_id,
+             COALESCE(pp.comments_enabled, TRUE) AS comments_enabled,
+             EXISTS (
+               SELECT 1 FROM blocked_users b
+               WHERE (b.blocker_user_id = $2 AND b.blocked_user_id = p.user_id)
+                  OR (b.blocker_user_id = p.user_id AND b.blocked_user_id = $2)
+             ) AS blocked
+      FROM products p
+      LEFT JOIN privacy_preferences pp ON pp.user_id = p.user_id
+      WHERE p.id = $1
       LIMIT 1
       `,
-      [productId]
+      [productId, userId]
     );
 
     if (produit.rows.length === 0) {
@@ -701,6 +760,15 @@ const ajouterCommentaire = async (req, res) => {
         success: false,
         message: 'Publication introuvable.',
       });
+    }
+    if (produit.rows[0].blocked) {
+      return res.status(403).json({ success: false, message: 'Cette interaction n’est pas autorisée.' });
+    }
+    if (!produit.rows[0].comments_enabled) {
+      return res.status(403).json({ success: false, message: 'Les commentaires sont désactivés pour cette publication.' });
+    }
+    if (!await interactionVendeurAutorisee(userId, Number(produit.rows[0].user_id))) {
+      return res.status(403).json({ success: false, message: 'Ce vendeur limite actuellement les interactions.' });
     }
 
     const result = await pool.query(
@@ -725,6 +793,8 @@ const ajouterCommentaire = async (req, res) => {
       ]
     );
 
+    signalerNotificationInterne({ recipientId: Number(produit.rows[0].user_id), actorId: userId,
+      type: 'comment', entityId: Number(result.rows[0].id), metadata: { product_id: productId }, dedupeKey: `comment:${result.rows[0].id}` });
     const compteur = await pool.query(
       `
       SELECT COUNT(*)::int AS commentaires
@@ -773,24 +843,33 @@ const obtenirCommentaires = async (req, res) => {
         pc.user_id,
         pc.commentaire,
         pc.created_at,
-        u.nom,
-        u.prenom,
-        COALESCE(
-          NULLIF(u.profile_photo_url, ''),
-          NULLIF(seller_media.profile_photo_url, ''),
-          NULLIF(s.logo_url, '')
-        ) AS profile_photo_url
+        CASE WHEN COALESCE(author_privacy.show_name, TRUE) THEN u.nom ELSE 'Utilisateur' END AS nom,
+        CASE WHEN COALESCE(author_privacy.show_name, TRUE) THEN u.prenom ELSE NULL END AS prenom,
+        CASE
+          WHEN s.id IS NOT NULL THEN COALESCE(NULLIF(s.logo_url, ''), NULLIF(seller_media.profile_photo_url, ''))
+          WHEN COALESCE(author_privacy.show_profile_photo, TRUE) THEN NULLIF(u.profile_photo_url, '')
+          ELSE NULL
+        END AS profile_photo_url
 
       FROM product_comments pc
 
       INNER JOIN users u
         ON pc.user_id = u.id
+      INNER JOIN products product ON product.id = pc.product_id
+      LEFT JOIN privacy_preferences author_privacy ON author_privacy.user_id = pc.user_id
+      LEFT JOIN privacy_preferences owner_privacy ON owner_privacy.user_id = product.user_id
       LEFT JOIN seller_profiles s
         ON s.user_id = pc.user_id
       LEFT JOIN seller_profile_media seller_media
         ON seller_media.seller_profile_id = s.id
 
       WHERE pc.product_id = $1
+        AND COALESCE(owner_privacy.comments_enabled, TRUE) = TRUE
+        AND NOT EXISTS (
+          SELECT 1 FROM blocked_users b
+          WHERE (b.blocker_user_id = product.user_id AND b.blocked_user_id = pc.user_id)
+             OR (b.blocker_user_id = pc.user_id AND b.blocked_user_id = product.user_id)
+        )
 
       ORDER BY pc.created_at ASC, pc.id ASC
       `,

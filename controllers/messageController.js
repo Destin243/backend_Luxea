@@ -7,6 +7,7 @@ const {
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const r2 = require('../config/r2');
 const PUBLIC_URL = process.env.R2_PUBLIC_URL?.replace(/\/+$/, '');
+const { signalerNotificationInterne } = require('../services/notificationService');
 
 const urlPubliquePhoto = (url) => {
   if (typeof url !== 'string' || !url.trim()) return null;
@@ -96,18 +97,28 @@ const obtenirConversations = async (req, res) => {
       SELECT
         c.id,
         CASE WHEN c.user1_id = $1 THEN c.user2_id ELSE c.user1_id END AS autre_user_id,
-        u.nom,
-        u.prenom,
-        COALESCE(
-          NULLIF(u.profile_photo_url, ''),
-          NULLIF(seller_media.profile_photo_url, ''),
-          NULLIF(s.logo_url, '')
-        ) AS profile_photo_url,
+        CASE WHEN COALESCE(privacy.show_name, TRUE) THEN u.nom ELSE 'Utilisateur' END AS nom,
+        CASE WHEN COALESCE(privacy.show_name, TRUE) THEN u.prenom ELSE NULL END AS prenom,
+        CASE
+          WHEN s.id IS NOT NULL THEN COALESCE(NULLIF(s.logo_url, ''), NULLIF(seller_media.profile_photo_url, ''))
+          WHEN COALESCE(privacy.show_profile_photo, TRUE) THEN NULLIF(u.profile_photo_url, '')
+          ELSE NULL
+        END AS profile_photo_url,
         EXISTS (
           SELECT 1 FROM seller_profiles s WHERE s.user_id = u.id
         ) AS is_seller,
-        u.last_seen_at,
-        COALESCE(u.last_seen_at >= NOW() - INTERVAL '2 minutes', FALSE) AS is_online,
+        COALESCE(s.is_verified, FALSE) AS is_verified,
+        CASE
+          WHEN COALESCE(privacy.show_online_status, TRUE)
+           AND COALESCE(privacy.last_seen_visibility, 'everyone') <> 'nobody'
+          THEN u.last_seen_at
+          ELSE NULL
+        END AS last_seen_at,
+        COALESCE(
+          COALESCE(privacy.show_online_status, TRUE)
+          AND u.last_seen_at >= NOW() - INTERVAL '2 minutes',
+          FALSE
+        ) AS is_online,
         COALESCE(
           NULLIF(dernier.contenu, ''),
           CASE
@@ -131,6 +142,7 @@ const obtenirConversations = async (req, res) => {
       END
       LEFT JOIN seller_profiles s ON s.user_id = u.id
       LEFT JOIN seller_profile_media seller_media ON seller_media.seller_profile_id = s.id
+      LEFT JOIN privacy_preferences privacy ON privacy.user_id = u.id
       LEFT JOIN LATERAL (
         SELECT m.contenu, m.created_at, m.sender_id, m.image_url, m.produit_id
         FROM messages m
@@ -138,7 +150,12 @@ const obtenirConversations = async (req, res) => {
         ORDER BY m.created_at DESC, m.id DESC
         LIMIT 1
       ) dernier ON TRUE
-      WHERE c.user1_id = $1 OR c.user2_id = $1
+      WHERE (c.user1_id = $1 OR c.user2_id = $1)
+        AND NOT EXISTS (
+          SELECT 1 FROM blocked_users b
+          WHERE (b.blocker_user_id = $1 AND b.blocked_user_id = u.id)
+             OR (b.blocker_user_id = u.id AND b.blocked_user_id = $1)
+        )
       ORDER BY dernier.created_at DESC NULLS LAST, c.id DESC
       `,
       [userId]
@@ -223,6 +240,34 @@ const obtenirOuCreerConversation = async (req, res) => {
       });
     }
 
+    const blocage = await pool.query(
+      `SELECT EXISTS (
+         SELECT 1 FROM blocked_users
+         WHERE (blocker_user_id = $1 AND blocked_user_id = $2)
+            OR (blocker_user_id = $2 AND blocked_user_id = $1)
+       ) AS blocked`,
+      [userId, destinataireId]
+    );
+    if (blocage.rows[0]?.blocked) {
+      return res.status(403).json({ success: false, message: 'Cette conversation n’est pas autorisée.' });
+    }
+
+    const sellerRules = await pool.query(
+      `SELECT commercial_requests_enabled, availability_status, interaction_visibility, moderation_status
+       FROM seller_profiles WHERE user_id = $1`, [destinataireId]
+    );
+    if (sellerRules.rowCount) {
+      const settings = sellerRules.rows[0];
+      if (!['legacy', 'approved'].includes(settings.moderation_status || 'legacy')) return res.status(403).json({ success: false, message: 'Cette boutique n’accepte pas encore de demandes.' });
+      if (!settings.commercial_requests_enabled || settings.availability_status === 'unavailable' || settings.interaction_visibility === 'nobody') {
+        return res.status(403).json({ success: false, message: 'Ce vendeur n’accepte pas de nouvelles demandes pour le moment.' });
+      }
+      if (settings.interaction_visibility === 'followers') {
+        const follow = await pool.query('SELECT 1 FROM seller_follows WHERE follower_user_id=$1 AND seller_user_id=$2', [userId, destinataireId]);
+        if (!follow.rowCount) return res.status(403).json({ success: false, message: 'Ce vendeur accepte les demandes de ses abonnés uniquement.' });
+      }
+    }
+
     // Chercher une conversation existante,
     // quel que soit l'ordre des participants.
     const recherche = await pool.query(
@@ -244,6 +289,25 @@ const obtenirOuCreerConversation = async (req, res) => {
         conversationId: recherche.rows[0].id,
         nouvelle: false,
       });
+    }
+
+    const regle = await pool.query(
+      `SELECT COALESCE(who_can_message, 'everyone') AS rule
+       FROM privacy_preferences WHERE user_id = $1`, [destinataireId]
+    );
+    const rule = regle.rows[0]?.rule || 'everyone';
+    if (rule === 'nobody') {
+      return res.status(403).json({ success: false, message: 'Ce compte n’accepte pas de nouvelles conversations.' });
+    }
+    if (rule === 'followers') {
+      const relation = await pool.query(
+        `SELECT EXISTS (
+           SELECT 1 FROM seller_follows WHERE follower_user_id = $1 AND seller_user_id = $2
+         ) AS allowed`, [userId, destinataireId]
+      );
+      if (!relation.rows[0]?.allowed) {
+        return res.status(403).json({ success: false, message: 'Ce compte accepte les conversations de ses abonnés uniquement.' });
+      }
     }
 
     // Créer la conversation.
@@ -350,13 +414,15 @@ const envoyerMessage = async (req, res) => {
     // Vérifier que l'utilisateur participe à la conversation.
     const conversation = await pool.query(
       `
-      SELECT id
+      SELECT id, user1_id, user2_id
       FROM conversations
       WHERE
         id = $1
-        AND (
-          user1_id = $2
-          OR user2_id = $2
+        AND (user1_id = $2 OR user2_id = $2)
+        AND NOT EXISTS (
+          SELECT 1 FROM blocked_users b
+          WHERE (b.blocker_user_id = $2 AND b.blocked_user_id = CASE WHEN user1_id = $2 THEN user2_id ELSE user1_id END)
+             OR (b.blocker_user_id = CASE WHEN user1_id = $2 THEN user2_id ELSE user1_id END AND b.blocked_user_id = $2)
         )
       LIMIT 1
       `,
@@ -368,6 +434,23 @@ const envoyerMessage = async (req, res) => {
         success: false,
         message: 'Accès à cette conversation refusé.',
       });
+    }
+
+    const destinataireId = Number(conversation.rows[0].user1_id) === userId
+      ? Number(conversation.rows[0].user2_id) : Number(conversation.rows[0].user1_id);
+    const sellerRules = await pool.query(
+      `SELECT commercial_requests_enabled, availability_status, interaction_visibility, moderation_status FROM seller_profiles WHERE user_id=$1`, [destinataireId]
+    );
+    if (sellerRules.rowCount) {
+      const settings = sellerRules.rows[0];
+      if (!['legacy', 'approved'].includes(settings.moderation_status || 'legacy')) return res.status(403).json({ success: false, message: 'Cette boutique n’accepte pas encore de demandes.' });
+      if (!settings.commercial_requests_enabled || settings.availability_status === 'unavailable' || settings.interaction_visibility === 'nobody') {
+        return res.status(403).json({ success: false, message: 'Ce vendeur n’accepte pas de demandes pour le moment.' });
+      }
+      if (settings.interaction_visibility === 'followers') {
+        const follow = await pool.query('SELECT 1 FROM seller_follows WHERE follower_user_id=$1 AND seller_user_id=$2', [userId, destinataireId]);
+        if (!follow.rowCount) return res.status(403).json({ success: false, message: 'Ce vendeur accepte les demandes de ses abonnés uniquement.' });
+      }
     }
 
     if (produitId !== null) {
@@ -410,6 +493,14 @@ const envoyerMessage = async (req, res) => {
       [Number(conversationId), userId, contenuNettoye, produitId]
     );
 
+    pool.query('SELECT 1 FROM seller_profiles WHERE user_id = $1 LIMIT 1', [destinataireId])
+      .then((profil) => signalerNotificationInterne({
+        recipientId: destinataireId, actorId: userId,
+        type: profil.rows.length ? 'seller_customer_message' : 'new_message',
+        entityId: Number(result.rows[0].id), dedupeKey: `message:${result.rows[0].id}`,
+        metadata: { conversation_id: Number(result.rows[0].conversation_id) },
+      }))
+      .catch(() => {});
     return res.status(201).json({
       success: true,
       message: result.rows[0],
@@ -463,9 +554,11 @@ const obtenirMessages = async (req, res) => {
       FROM conversations
       WHERE
         id = $1
-        AND (
-          user1_id = $2
-          OR user2_id = $2
+        AND (user1_id = $2 OR user2_id = $2)
+        AND NOT EXISTS (
+          SELECT 1 FROM blocked_users b
+          WHERE (b.blocker_user_id = $2 AND b.blocked_user_id = CASE WHEN user1_id = $2 THEN user2_id ELSE user1_id END)
+             OR (b.blocker_user_id = CASE WHEN user1_id = $2 THEN user2_id ELSE user1_id END AND b.blocked_user_id = $2)
         )
       LIMIT 1
       `,
@@ -511,16 +604,16 @@ const obtenirMessages = async (req, res) => {
         m.image_url,
         m.produit_id,
         m.created_at,
-        m.lu,
+        CASE WHEN COALESCE(receipt_privacy.read_receipts_enabled, TRUE) THEN m.lu ELSE FALSE END AS lu,
         m.delivered_at,
-        m.read_at,
+        CASE WHEN COALESCE(receipt_privacy.read_receipts_enabled, TRUE) THEN m.read_at ELSE NULL END AS read_at,
         CASE
-          WHEN m.lu OR m.read_at IS NOT NULL THEN 'read'
+          WHEN COALESCE(receipt_privacy.read_receipts_enabled, TRUE) AND (m.lu OR m.read_at IS NOT NULL) THEN 'read'
           WHEN m.delivered_at IS NOT NULL THEN 'delivered'
           ELSE 'sent'
         END AS status,
-        u.nom,
-        u.prenom,
+        CASE WHEN COALESCE(sender_privacy.show_name, TRUE) THEN u.nom ELSE 'Utilisateur' END AS nom,
+        CASE WHEN COALESCE(sender_privacy.show_name, TRUE) THEN u.prenom ELSE NULL END AS prenom,
         CASE WHEN p.id IS NULL THEN NULL ELSE jsonb_build_object(
           'id', p.id,
           'description', p.description,
@@ -534,6 +627,10 @@ const obtenirMessages = async (req, res) => {
         ) END AS produit
       FROM messages m
       JOIN users u ON u.id = m.sender_id
+      JOIN conversations c ON c.id = m.conversation_id
+      LEFT JOIN privacy_preferences sender_privacy ON sender_privacy.user_id = m.sender_id
+      LEFT JOIN privacy_preferences receipt_privacy
+        ON receipt_privacy.user_id = CASE WHEN c.user1_id = m.sender_id THEN c.user2_id ELSE c.user1_id END
       LEFT JOIN products p ON p.id = m.produit_id
       WHERE m.conversation_id = $1
       ORDER BY m.created_at ASC, m.id ASC
@@ -581,6 +678,11 @@ const verifierParticipation = async (conversationId, userId) => {
   const result = await pool.query(
     `SELECT id FROM conversations
      WHERE id = $1 AND (user1_id = $2 OR user2_id = $2)
+       AND NOT EXISTS (
+         SELECT 1 FROM blocked_users b
+         WHERE (b.blocker_user_id = $2 AND b.blocked_user_id = CASE WHEN user1_id = $2 THEN user2_id ELSE user1_id END)
+            OR (b.blocker_user_id = CASE WHEN user1_id = $2 THEN user2_id ELSE user1_id END AND b.blocked_user_id = $2)
+       )
      LIMIT 1`,
     [conversationId, userId]
   );

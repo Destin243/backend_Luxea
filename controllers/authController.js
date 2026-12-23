@@ -8,6 +8,9 @@ const {
 } = require("@aws-sdk/client-s3");
 const { getSignedUrl } = require("@aws-sdk/s3-request-presigner");
 const r2 = require("../config/r2");
+const { verifierCode, dechiffrer } = require('../services/totp');
+const { alerterSecurite } = require('../services/securityAlerts');
+const { creerSession, journaliserEvenementSecurite, normaliserNomAppareil, normaliserPlateforme } = require("../services/securitySessions");
 const {
   envoyerSmsCodeReinitialisation,
   normaliserTelephoneE164,
@@ -190,7 +193,7 @@ const inscription = async (req, res) => {
       `INSERT INTO users
         (nom, prenom, date_naissance, telephone, email, mot_de_passe)
        VALUES ($1, $2, $3, $4, $5, $6)
-       RETURNING id, nom, prenom, telephone, email, created_at`,
+       RETURNING id, nom, prenom, telephone, email, created_at, preferred_language`,
       [
         nom,
         prenom,
@@ -247,7 +250,8 @@ const connexion = async (req, res) => {
     const identifiantNormalise = identifiant.trim();
 
        const result = await pool.query(
-  `SELECT id, nom, prenom, telephone, email, mot_de_passe
+  `SELECT id, nom, prenom, telephone, email, mot_de_passe, preferred_language, account_status,
+          two_factor_enabled, two_factor_secret, two_factor_recovery_hashes
    FROM users
    WHERE telephone = $1 OR email = $1
    LIMIT 1`,
@@ -255,10 +259,7 @@ const connexion = async (req, res) => {
 );
 
     if (result.rows.length === 0) {
-      return res.status(401).json({
-        success: false,
-        message: "Identifiant ou mot de passe incorrect",
-      });
+      return res.status(401).json({ success: false, message: "Identifiant ou mot de passe incorrect" });
     }
 
     const user = result.rows[0];
@@ -269,10 +270,36 @@ const connexion = async (req, res) => {
     );
 
     if (!motDePasseCorrect) {
-      return res.status(401).json({
-        success: false,
-        message: "Identifiant ou mot de passe incorrect",
-      });
+      await journaliserEvenementSecurite({
+        userId: user.id,
+        eventType: "login_failed",
+        metadata: { reason: "invalid_credentials" },
+        ipAddress: req.ip,
+        userAgent: req.get("user-agent"),
+      }).catch(() => {});
+      return res.status(401).json({ success: false, message: "Identifiant ou mot de passe incorrect" });
+    }
+
+    if (user.account_status === 'deactivated') {
+      return res.status(403).json({ success: false, code: 'ACCOUNT_DEACTIVATED', message: 'Ce compte est désactivé. Réactive-le avant de te connecter.' });
+    }
+
+    if (user.two_factor_enabled) {
+      const code = typeof req.body.code_2fa === 'string' ? req.body.code_2fa.trim() : '';
+      let valide = Boolean(user.two_factor_secret && /^\d{6}$/.test(code) && verifierCode(dechiffrer(user.two_factor_secret), code));
+      if (!valide && /^[A-F0-9]{10}$/i.test(code)) {
+        const hash = crypto.createHash('sha256').update(code.toUpperCase()).digest('hex');
+        const recovery = await pool.query(
+          `UPDATE users SET two_factor_recovery_hashes = COALESCE((
+             SELECT jsonb_agg(recovery.value) FROM jsonb_array_elements_text(two_factor_recovery_hashes) AS recovery(value) WHERE recovery.value <> $2
+           ), '[]'::jsonb)
+           WHERE id = $1 AND two_factor_recovery_hashes ? $2 RETURNING id`, [user.id, hash]
+        );
+        valide = recovery.rowCount > 0;
+      }
+      if (!valide) {
+        return res.status(401).json({ success: false, two_factor_required: true, message: code ? 'Code de double authentification invalide.' : 'Code de double authentification requis.' });
+      }
     }
 
     if (!process.env.JWT_SECRET) {
@@ -284,18 +311,21 @@ const connexion = async (req, res) => {
       });
     }
 
-    // Créer le token de connexion
+    const sessionId = crypto.randomUUID();
+    const expiration = Math.floor(Date.now() / 1000) + 7 * 24 * 60 * 60;
     const token = jwt.sign(
-      {
-        id: user.id,
-        email: user.email,
-      },
+      { id: user.id, email: user.email, sid: sessionId, exp: expiration },
       process.env.JWT_SECRET,
-      {
-        algorithm: "HS256",
-        expiresIn: "7d",
-      }
+      { algorithm: "HS256" }
     );
+    const userAgent = req.get("user-agent") || null;
+    const platform = normaliserPlateforme(req.get("x-device-platform") || "inconnue");
+    const deviceName = normaliserNomAppareil(req.get("x-device-name"), "Appareil mobile");
+    await creerSession({
+      userId: user.id, sessionId, token,
+      expiresAt: new Date(expiration * 1000), deviceName, platform,
+      ipAddress: req.ip || null, userAgent,
+    });
 
     return res.status(200).json({
       success: true,
@@ -307,6 +337,7 @@ const connexion = async (req, res) => {
         prenom: user.prenom,
         telephone: user.telephone,
         email: user.email,
+        preferred_language: user.preferred_language || 'fr',
       },
     });
   } catch (error) {
@@ -328,7 +359,7 @@ const moi = async (req, res) => {
     const userId = req.user.id;
 
     const result = await pool.query(
-      `SELECT id, nom, prenom, email, telephone, profile_photo_url, quartier
+      `SELECT id, nom, prenom, date_naissance, email, telephone, email_verified_at, phone_verified_at, profile_photo_url, quartier, preferred_language
        FROM users
        WHERE id = $1`,
       [userId]
@@ -352,6 +383,280 @@ const moi = async (req, res) => {
       success: false,
       message: "Erreur serveur",
     });
+  }
+};
+
+
+const modifierLanguePreferee = async (req, res) => {
+  const userId = obtenirIdUtilisateurConnecte(req);
+  if (userId === null) {
+    return res.status(401).json({ success: false, code: "AUTH_REQUIRED", message: "Authentification requise." });
+  }
+  const body = req.body;
+  const language = body?.language;
+  if (!body || Object.keys(body).length !== 1 || !['fr', 'en', 'system'].includes(language)) {
+    return res.status(400).json({ success: false, code: "UNSUPPORTED_LANGUAGE", message: "Code de langue non pris en charge." });
+  }
+  try {
+    const result = await pool.query(
+      `UPDATE users SET preferred_language = $1 WHERE id = $2 RETURNING preferred_language`,
+      [language, userId]
+    );
+    if (!result.rowCount) {
+      return res.status(404).json({ success: false, code: "USER_NOT_FOUND", message: "Utilisateur introuvable." });
+    }
+    return res.status(200).json({ success: true, preferred_language: result.rows[0].preferred_language });
+  } catch (error) {
+    console.error("Erreur de préférence linguistique :", error.message);
+    return res.status(500).json({ success: false, code: "LANGUAGE_SAVE_FAILED", message: "Impossible d'enregistrer la langue." });
+  }
+};
+
+const modifierInformationsPersonnelles = async (req, res) => {
+  const userId = obtenirIdUtilisateurConnecte(req);
+  if (userId === null) {
+    return res.status(401).json({ success: false, message: "Authentification invalide." });
+  }
+
+  const corps = req.body || {};
+  const champs = ["nom", "prenom", "date_naissance", "email", "telephone"];
+  const champsFournis = champs.filter((champ) => Object.hasOwn(corps, champ));
+  if (champsFournis.length === 0) {
+    return res.status(400).json({ success: false, message: "Aucune information à modifier." });
+  }
+
+  try {
+    const actuelResultat = await pool.query(
+      `SELECT id, nom, prenom, date_naissance, email, telephone, mot_de_passe
+       FROM users
+       WHERE id = $1`,
+      [userId]
+    );
+    const actuel = actuelResultat.rows[0];
+    if (!actuel) {
+      return res.status(404).json({ success: false, message: "Utilisateur introuvable." });
+    }
+
+    const valeurs = {
+      nom: actuel.nom,
+      prenom: actuel.prenom,
+      date_naissance: actuel.date_naissance,
+      email: actuel.email,
+      telephone: actuel.telephone,
+    };
+
+    for (const champ of ["nom", "prenom"]) {
+      if (!Object.hasOwn(corps, champ)) continue;
+      if (typeof corps[champ] !== "string" || !corps[champ].trim() || corps[champ].trim().length > 80) {
+        return res.status(400).json({ success: false, message: `${champ} doit contenir entre 1 et 80 caractères.` });
+      }
+      valeurs[champ] = corps[champ].trim();
+    }
+
+    if (Object.hasOwn(corps, "date_naissance")) {
+      const date = corps.date_naissance;
+      const dateValide = typeof date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(date)
+        && !Number.isNaN(Date.parse(`${date}T00:00:00.000Z`))
+        && new Date(`${date}T00:00:00.000Z`).toISOString().slice(0, 10) === date
+        && date <= new Date().toISOString().slice(0, 10);
+      if (!dateValide) {
+        return res.status(400).json({ success: false, message: "La date de naissance doit être une date valide au format AAAA-MM-JJ." });
+      }
+      valeurs.date_naissance = date;
+    }
+
+    if (Object.hasOwn(corps, "email")) {
+      if (corps.email !== null && typeof corps.email !== "string") {
+        return res.status(400).json({ success: false, message: "L'adresse e-mail doit être du texte." });
+      }
+      const email = typeof corps.email === "string" ? corps.email.trim().toLowerCase() : "";
+      if (email && (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) {
+        return res.status(400).json({ success: false, message: "L'adresse e-mail n'est pas valide." });
+      }
+      valeurs.email = email || null;
+    }
+
+    if (Object.hasOwn(corps, "telephone")) {
+      if (corps.telephone !== null && typeof corps.telephone !== "string") {
+        return res.status(400).json({ success: false, message: "Le numéro de téléphone doit être du texte." });
+      }
+      const telephoneSaisi = typeof corps.telephone === "string" ? corps.telephone.trim() : "";
+      const telephone = telephoneSaisi ? normaliserTelephoneE164(telephoneSaisi) : null;
+      if (telephoneSaisi && !telephone) {
+        return res.status(400).json({ success: false, message: "Le numéro doit être au format international, par exemple +243..." });
+      }
+      valeurs.telephone = telephone;
+    }
+
+    if (typeof corps.mot_de_passe_actuel !== "string" || !corps.mot_de_passe_actuel) {
+      return res.status(400).json({ success: false, message: "Saisis ton mot de passe actuel pour confirmer la modification." });
+    }
+    const motDePasseCorrect = await bcrypt.compare(corps.mot_de_passe_actuel, actuel.mot_de_passe);
+    if (!motDePasseCorrect) {
+      return res.status(401).json({ success: false, message: "Le mot de passe actuel est incorrect." });
+    }
+
+    if (
+      valeurs.email !== actuel.email ||
+      String(valeurs.telephone || "") !== String(actuel.telephone || "")
+    ) {
+      return res.status(409).json({
+        success: false,
+        message: "Vérifie d’abord ce contact avec /api/auth/moi/contact-change/request puis /api/auth/moi/contact-change/verify.",
+      });
+    }
+
+    if (!valeurs.email && !valeurs.telephone) {
+      return res.status(400).json({ success: false, message: "Conserve au moins une adresse e-mail ou un numéro de téléphone sur ton compte." });
+    }
+
+    const doublon = await pool.query(
+      `SELECT id
+       FROM users
+       WHERE id <> $1
+         AND (
+           ($2::text IS NOT NULL AND LOWER(email) = $2)
+           OR (
+             $3::text IS NOT NULL
+             AND regexp_replace(COALESCE(telephone::text, ''), '[^0-9]', '', 'g') =
+                 regexp_replace($3, '[^0-9]', '', 'g')
+           )
+         )
+       LIMIT 1`,
+      [userId, valeurs.email, valeurs.telephone]
+    );
+    if (doublon.rows.length > 0) {
+      return res.status(409).json({ success: false, message: "Cette adresse e-mail ou ce numéro est déjà associé à un compte." });
+    }
+
+    const resultat = await pool.query(
+      `UPDATE users
+       SET nom = $1, prenom = $2, date_naissance = $3, email = $4, telephone = $5
+       WHERE id = $6
+       RETURNING id, nom, prenom, date_naissance, email, telephone, profile_photo_url, quartier, preferred_language`,
+      [valeurs.nom, valeurs.prenom, valeurs.date_naissance, valeurs.email, valeurs.telephone, userId]
+    );
+    const emailModifie = valeurs.email !== actuel.email;
+    const telephoneModifie = String(valeurs.telephone || '') !== String(actuel.telephone || '');
+    if (emailModifie || telephoneModifie) {
+      await journaliserEvenementSecurite({
+        userId, sessionId: req.sessionId, eventType: "recovery_contact_changed",
+        metadata: { email_changed: emailModifie, phone_changed: telephoneModifie },
+        ipAddress: req.ip, userAgent: req.get("user-agent"),
+      }).catch(() => {});
+    }
+    return res.status(200).json({ success: true, user: resultat.rows[0] });
+  } catch (error) {
+    if (error.code === "23505") {
+      return res.status(409).json({ success: false, message: "Cette adresse e-mail ou ce numéro est déjà associé à un compte." });
+    }
+    console.error("Erreur modification informations personnelles :", error.message);
+    return res.status(500).json({ success: false, message: "Impossible d'enregistrer les informations personnelles." });
+  }
+};
+
+const modifierMotDePasseUtilisateur = async (req, res) => {
+  const userId = obtenirIdUtilisateurConnecte(req);
+  if (userId === null) {
+    return res.status(401).json({ success: false, message: "Authentification invalide." });
+  }
+
+  const {
+    mot_de_passe_actuel,
+    nouveau_mot_de_passe,
+    confirmation_mot_de_passe,
+  } = req.body || {};
+  if (
+    typeof mot_de_passe_actuel !== "string" || !mot_de_passe_actuel ||
+    typeof nouveau_mot_de_passe !== "string" ||
+    typeof confirmation_mot_de_passe !== "string"
+  ) {
+    return res.status(400).json({ success: false, message: "Tous les champs du formulaire sont obligatoires." });
+  }
+  if (nouveau_mot_de_passe !== confirmation_mot_de_passe) {
+    return res.status(400).json({ success: false, message: "La confirmation du nouveau mot de passe ne correspond pas." });
+  }
+  if (!validerMotDePasse(nouveau_mot_de_passe)) {
+    return res.status(400).json({
+      success: false,
+      message: "Le mot de passe doit contenir entre 8 et 128 caractères, au moins une lettre et un chiffre, sans espace.",
+    });
+  }
+
+  let client;
+  let transactionCommencee = false;
+  try {
+    client = await pool.connect();
+    await client.query("BEGIN");
+    transactionCommencee = true;
+
+    const resultatUtilisateur = await client.query(
+      "SELECT mot_de_passe FROM users WHERE id = $1 FOR UPDATE",
+      [userId]
+    );
+    const utilisateur = resultatUtilisateur.rows[0];
+    if (!utilisateur) {
+      await client.query("ROLLBACK");
+      transactionCommencee = false;
+      return res.status(404).json({ success: false, message: "Utilisateur introuvable." });
+    }
+
+    const motDePasseActuelCorrect = await bcrypt.compare(
+      mot_de_passe_actuel,
+      utilisateur.mot_de_passe
+    );
+    if (!motDePasseActuelCorrect) {
+      await client.query("ROLLBACK");
+      transactionCommencee = false;
+      await journaliserEvenementSecurite({
+        userId, sessionId: req.sessionId, eventType: "password_change_failed",
+        metadata: { reason: "invalid_current_password" },
+        ipAddress: req.ip, userAgent: req.get("user-agent"),
+      }).catch(() => {});
+      return res.status(401).json({ success: false, message: "Le mot de passe actuel est incorrect." });
+    }
+
+    if (await bcrypt.compare(nouveau_mot_de_passe, utilisateur.mot_de_passe)) {
+      await client.query("ROLLBACK");
+      transactionCommencee = false;
+      return res.status(400).json({ success: false, message: "Choisis un nouveau mot de passe différent de l’actuel." });
+    }
+
+    const motDePasseHash = await bcrypt.hash(nouveau_mot_de_passe, 10);
+    await client.query(
+      "UPDATE users SET mot_de_passe = $1 WHERE id = $2",
+      [motDePasseHash, userId]
+    );
+    await client.query(
+      "DELETE FROM password_reset_codes WHERE user_id = $1",
+      [userId]
+    );
+    await client.query(
+      "UPDATE user_sessions SET revoked_at = NOW(), revocation_reason = 'password_changed' " +
+      "WHERE user_id = $1 AND id <> $2 AND revoked_at IS NULL",
+      [userId, req.sessionId]
+    );
+    await journaliserEvenementSecurite({
+      userId, sessionId: req.sessionId, eventType: "password_changed",
+      ipAddress: req.ip, userAgent: req.get("user-agent"), db: client,
+    });
+
+    await client.query("COMMIT");
+    transactionCommencee = false;
+    await alerterSecurite({ userId, setting: 'password_changed', eventType: 'password_changed', entityId: null });
+    return res.status(200).json({ success: true, message: "Mot de passe modifié avec succès." });
+  } catch (error) {
+    if (client && transactionCommencee) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (_) {
+        // La connexion est quand même libérée dans finally.
+      }
+    }
+    console.error("Erreur modification mot de passe :", error.message);
+    return res.status(500).json({ success: false, message: "Impossible de modifier le mot de passe." });
+  } finally {
+    if (client) client.release();
   }
 };
 
@@ -799,9 +1104,19 @@ const reinitialiserMotDePasse = async (req, res) => {
        WHERE user_id = $1`,
       [utilisateur.id]
     );
+    await client.query(
+      "UPDATE user_sessions SET revoked_at = NOW(), revocation_reason = 'password_reset' " +
+      "WHERE user_id = $1 AND revoked_at IS NULL",
+      [utilisateur.id]
+    );
+    await journaliserEvenementSecurite({
+      userId: utilisateur.id, eventType: "password_reset",
+      ipAddress: req.ip, userAgent: req.get("user-agent"), db: client,
+    });
 
     await client.query("COMMIT");
     transactionCommencee = false;
+    await alerterSecurite({ userId: utilisateur.id, setting: 'password_changed', eventType: 'password_reset', entityId: null });
 
     return res.status(200).json({
       success: true,
@@ -838,6 +1153,9 @@ module.exports = {
   verifierCodeReinitialisation,
   reinitialiserMotDePasse,
   moi,
+  modifierLanguePreferee,
+  modifierInformationsPersonnelles,
+  modifierMotDePasseUtilisateur,
   modifierQuartierUtilisateur,
   genererUrlPhotoProfilUtilisateur,
   enregistrerPhotoProfilUtilisateur,

@@ -20,6 +20,7 @@ const LONGUEUR_MAX_LOGO_URL = 2048;
 const TAILLE_MAX_IMAGE = 10 * 1024 * 1024;
 const BUCKET_NAME = process.env.R2_BUCKET_NAME;
 const PUBLIC_URL = process.env.R2_PUBLIC_URL?.replace(/\/+$/, "");
+const { signalerNotificationInterne } = require("../services/notificationService");
 
 const urlPubliquePhotoProfil = (url) => {
   if (typeof url !== "string" || !url.trim()) return null;
@@ -319,17 +320,27 @@ const obtenirMaBoutique = async (req, res) => {
         s.user_id,
         s.nom_boutique,
         s.categorie,
+        s.ville,
+        s.commune,
         s.quartier,
         s.is_verified,
+        s.moderation_status,
+        s.moderation_review_note,
+        s.moderation_reviewed_at,
+        s.seller_terms_version,
         s.description,
         s.telephone,
+        s.telephone_public,
+        s.commercial_requests_enabled,
+        s.availability_status,
+        s.interaction_visibility,
         s.logo_url,
         s.localisation,
         s.created_at,
         COALESCE(
-                NULLIF(u.profile_photo_url, ''),
+                NULLIF(s.logo_url, ''),
                 NULLIF(m.profile_photo_url, ''),
-                NULLIF(s.logo_url, '')
+                NULLIF(u.profile_photo_url, '')
               ) AS profile_photo_url,
         m.cover_photo_url,
         (SELECT COUNT(*)::int FROM seller_follows sf WHERE sf.seller_user_id = s.user_id) AS followers_count,
@@ -379,7 +390,7 @@ const modifierProfilBoutique = async (req, res) => {
     return res.status(401).json({ success: false, message: "Authentification invalide." });
   }
   const body = req.body;
-  const champs = ["nom_boutique", "categorie", "localisation", "telephone", "description"];
+  const champs = ["nom_boutique", "categorie", "localisation", "telephone", "description", "telephone_public", "ville", "commune"];
   const modifies = Object.fromEntries(champs.map((champ) => [champ, Object.hasOwn(body, champ)]));
   if (!Object.values(modifies).some(Boolean)) {
     return res.status(400).json({ success: false, message: "Aucune information à modifier." });
@@ -390,6 +401,18 @@ const modifierProfilBoutique = async (req, res) => {
   const localisation = body.localisation;
   const telephone = body.telephone == null || body.telephone === "" ? null : body.telephone;
   const description = body.description == null || body.description === "" ? null : body.description;
+  const telephonePublic = body.telephone_public;
+  const ville = body.ville;
+  const commune = body.commune;
+  if (modifies.telephone_public && typeof telephonePublic !== "boolean") {
+    return res.status(400).json({ success: false, message: "Le choix de visibilité du téléphone est invalide." });
+  }
+  for (const champ of ['ville', 'commune']) {
+    const value = champ === 'ville' ? ville : commune;
+    if (modifies[champ] && (typeof value !== 'string' || !value.trim() || value.trim().length > 120)) {
+      return res.status(400).json({ success: false, message: `${champ} doit contenir entre 1 et 120 caractères.` });
+    }
+  }
 
   if (modifies.nom_boutique && !estTexteValide(nom, LONGUEUR_MAX_NOM)) {
     return res.status(400).json({ success: false, message: "Le nom de la boutique est obligatoire et ne doit pas dépasser 100 caractères." });
@@ -416,9 +439,18 @@ const modifierProfilBoutique = async (req, res) => {
            categorie = CASE WHEN $4::boolean THEN $5::varchar ELSE categorie END,
            localisation = CASE WHEN $6::boolean THEN $7::varchar ELSE localisation END,
            telephone = CASE WHEN $8::boolean THEN $9::varchar ELSE telephone END,
-           description = CASE WHEN $10::boolean THEN $11::text ELSE description END
+           description = CASE WHEN $10::boolean THEN $11::text ELSE description END,
+           telephone_public = CASE WHEN $12::boolean THEN $13::boolean ELSE telephone_public END,
+           telephone_public_consent_at = CASE
+             WHEN $12::boolean AND $13::boolean THEN NOW()
+             WHEN $12::boolean AND NOT $13::boolean THEN NULL
+             ELSE telephone_public_consent_at
+           END,
+           ville = CASE WHEN $14::boolean THEN $15::varchar ELSE ville END,
+           commune = CASE WHEN $16::boolean THEN $17::varchar ELSE commune END
        WHERE user_id = $1
-       RETURNING id, user_id, nom_boutique, categorie, quartier, is_verified,
+       RETURNING id, user_id, nom_boutique, categorie, ville, commune, quartier,
+                 is_verified, moderation_status, telephone_public,
                  localisation, description, telephone, logo_url, created_at`,
       [
         userId,
@@ -432,6 +464,12 @@ const modifierProfilBoutique = async (req, res) => {
         typeof telephone === "string" ? telephone.trim() : null,
         modifies.description,
         typeof description === "string" ? description.trim() : null,
+        modifies.telephone_public,
+        telephonePublic === true,
+        modifies.ville,
+        typeof ville === 'string' ? ville.trim() : null,
+        modifies.commune,
+        typeof commune === 'string' ? commune.trim() : null,
       ]
     );
     if (result.rows.length === 0) {
@@ -440,6 +478,38 @@ const modifierProfilBoutique = async (req, res) => {
     return res.status(200).json({ success: true, boutique: result.rows[0] });
   } catch (error) {
     return repondreErreurServeur(res, "Erreur modification boutique", error);
+  }
+};
+
+const modifierConfidentialiteProfessionnelle = async (req, res) => {
+  const userId = obtenirUserId(req);
+  if (!userId) return res.status(401).json({ success: false, message: 'Authentification invalide.' });
+  const body = req.body || {};
+  const keys = Object.keys(body);
+  const allowed = ['commercial_requests_enabled', 'availability_status', 'interaction_visibility'];
+  if (!keys.length || keys.some((key) => !allowed.includes(key))) {
+    return res.status(400).json({ success: false, message: 'Réglages professionnels invalides.' });
+  }
+  if (Object.hasOwn(body, 'commercial_requests_enabled') && typeof body.commercial_requests_enabled !== 'boolean') {
+    return res.status(400).json({ success: false, message: 'La valeur des demandes commerciales doit être booléenne.' });
+  }
+  if (Object.hasOwn(body, 'availability_status') && !['available', 'unavailable'].includes(body.availability_status)) {
+    return res.status(400).json({ success: false, message: 'État de disponibilité invalide.' });
+  }
+  if (Object.hasOwn(body, 'interaction_visibility') && !['everyone', 'followers', 'nobody'].includes(body.interaction_visibility)) {
+    return res.status(400).json({ success: false, message: 'Visibilité des interactions invalide.' });
+  }
+  const sets = keys.map((key, index) => `${key} = $${index + 2}`).join(', ');
+  try {
+    const result = await pool.query(
+      `UPDATE seller_profiles SET ${sets} WHERE user_id = $1
+       RETURNING commercial_requests_enabled, availability_status, interaction_visibility`,
+      [userId, ...keys.map((key) => body[key])]
+    );
+    if (!result.rowCount) return res.status(404).json({ success: false, message: 'Boutique introuvable.' });
+    return res.status(200).json({ success: true, settings: result.rows[0] });
+  } catch (error) {
+    return repondreErreurServeur(res, 'Erreur réglages confidentialité professionnelle', error);
   }
 };
 
@@ -499,17 +569,19 @@ const SELECT_VENDEURS_ANNUAIRE = `
     s.user_id,
     s.nom_boutique,
     s.categorie,
+    s.ville,
+    s.commune,
     s.quartier,
     s.localisation,
     s.is_verified,
+    s.moderation_status,
+    s.commercial_requests_enabled,
+    s.availability_status,
+    s.interaction_visibility,
     s.created_at,
-    u.nom,
-    u.prenom,
-    COALESCE(
-      NULLIF(m.profile_photo_url, ''),
-      NULLIF(u.profile_photo_url, ''),
-      NULLIF(s.logo_url, '')
-    ) AS profile_photo_url,
+    CASE WHEN COALESCE(owner_privacy.show_name, TRUE) THEN u.nom ELSE 'Utilisateur' END AS nom,
+    CASE WHEN COALESCE(owner_privacy.show_name, TRUE) THEN u.prenom ELSE NULL END AS prenom,
+    COALESCE(NULLIF(s.logo_url, ''), NULLIF(m.profile_photo_url, '')) AS profile_photo_url,
     m.cover_photo_url,
     (SELECT COUNT(*)::int FROM seller_follows sf WHERE sf.seller_user_id = s.user_id) AS followers_count,
     (SELECT COUNT(*)::int FROM products p WHERE p.user_id = s.user_id) AS products_count,
@@ -544,6 +616,7 @@ const SELECT_VENDEURS_ANNUAIRE = `
   FROM seller_profiles s
   JOIN users u ON u.id = s.user_id
   LEFT JOIN seller_profile_media m ON m.seller_profile_id = s.id
+  LEFT JOIN privacy_preferences owner_privacy ON owner_privacy.user_id = s.user_id
   LEFT JOIN LATERAL (
     SELECT COALESCE(
       JSON_AGG(JSON_BUILD_OBJECT('id', p.id, 'image_url', p.image_url) ORDER BY p.created_at DESC, p.id DESC),
@@ -610,12 +683,15 @@ const obtenirAnnuaireVendeurs = async (req, res) => {
     const result = await pool.query(
       `${SELECT_VENDEURS_ANNUAIRE}
        WHERE s.user_id <> $1
+         AND COALESCE(s.moderation_status, 'legacy') IN ('legacy', 'approved')
          AND ($2::text = '' OR
-           CONCAT_WS(' ', u.nom, u.prenom, s.nom_boutique, s.categorie, s.quartier, s.localisation) ILIKE '%' || $2 || '%' OR
+           CONCAT_WS(' ', CASE WHEN COALESCE(owner_privacy.show_name, TRUE) THEN u.nom ELSE NULL END, CASE WHEN COALESCE(owner_privacy.show_name, TRUE) THEN u.prenom ELSE NULL END, s.nom_boutique, s.categorie, s.ville, s.commune, s.quartier, s.localisation) ILIKE '%' || $2 || '%' OR
            EXISTS (SELECT 1 FROM products p WHERE p.user_id = s.user_id AND p.description ILIKE '%' || $2 || '%'))
          AND ($3::text IS NULL OR COALESCE(s.categorie, '') ~* $3)
          AND (NOT $4::boolean OR s.is_verified = TRUE)
          AND ($5::text IS NULL OR
+           COALESCE(s.ville, '') ILIKE '%' || $5 || '%' OR
+           COALESCE(s.commune, '') ILIKE '%' || $5 || '%' OR
            COALESCE(s.quartier, '') ILIKE '%' || $5 || '%' OR
            COALESCE(s.localisation, '') ILIKE '%' || $5 || '%')
        ORDER BY
@@ -681,7 +757,7 @@ const obtenirCampagnesDecouverteActives = async (req, res) => {
          s.categorie,
          s.quartier,
          s.localisation,
-         COALESCE(NULLIF(m.profile_photo_url, ''), NULLIF(u.profile_photo_url, ''), NULLIF(s.logo_url, '')) AS profile_photo_url,
+         COALESCE(NULLIF(m.profile_photo_url, ''), NULLIF(s.logo_url, '')) AS profile_photo_url,
          m.cover_photo_url,
          EXISTS (
            SELECT 1 FROM seller_follows sf
@@ -695,6 +771,7 @@ const obtenirCampagnesDecouverteActives = async (req, res) => {
          AND c.starts_at <= NOW()
          AND c.ends_at > NOW()
          AND s.user_id <> $1
+         AND COALESCE(s.moderation_status, 'legacy') IN ('legacy', 'approved')
        ORDER BY c.placement_position ASC, c.starts_at DESC, c.id DESC
        LIMIT $2`,
       [userId, limite]
@@ -727,23 +804,26 @@ const obtenirBoutiquePublique = async (req, res) => {
 
   try {
     const result = await pool.query(
-      `SELECT s.id, s.user_id, s.nom_boutique, s.categorie, s.quartier,
-              s.is_verified, s.description, s.telephone,
-              s.logo_url, s.localisation, s.created_at,
-              COALESCE(
-                NULLIF(u.profile_photo_url, ''),
-                NULLIF(m.profile_photo_url, ''),
-                NULLIF(s.logo_url, '')
-              ) AS profile_photo_url,
+      `SELECT s.id, s.user_id, s.nom_boutique, s.categorie,
+              s.ville, s.commune, s.quartier,
+              s.is_verified, s.moderation_status, s.description,
+              s.commercial_requests_enabled, s.availability_status, s.interaction_visibility,
+              CASE WHEN s.telephone_public AND COALESCE(owner_privacy.show_phone, FALSE) THEN s.telephone ELSE NULL END AS telephone,
+              s.telephone_public, s.logo_url, s.localisation, s.created_at,
+              CASE WHEN COALESCE(owner_privacy.show_name, TRUE) THEN u.nom ELSE 'Utilisateur' END AS nom,
+              CASE WHEN COALESCE(owner_privacy.show_name, TRUE) THEN u.prenom ELSE NULL END AS prenom,
+              COALESCE(NULLIF(s.logo_url, ''), NULLIF(m.profile_photo_url, '')) AS profile_photo_url,
               m.cover_photo_url,
               (SELECT COUNT(*)::int FROM seller_follows sf WHERE sf.seller_user_id = s.user_id) AS followers_count,
               (SELECT COUNT(*)::int FROM seller_follows sf WHERE sf.follower_user_id = s.user_id) AS following_count,
-              (SELECT COUNT(*)::int FROM products p WHERE p.user_id = s.user_id) AS products_count,
-              u.nom, u.prenom
+              (SELECT COUNT(*)::int FROM products p WHERE p.user_id = s.user_id) AS products_count
        FROM seller_profiles s
        JOIN users u ON u.id = s.user_id
        LEFT JOIN seller_profile_media m ON m.seller_profile_id = s.id
-       WHERE s.user_id = $1 LIMIT 1`,
+       LEFT JOIN privacy_preferences owner_privacy ON owner_privacy.user_id = s.user_id
+       WHERE s.user_id = $1
+         AND COALESCE(s.moderation_status, 'legacy') IN ('legacy', 'approved')
+       LIMIT 1`,
       [Number(userId)]
     );
 
@@ -786,24 +866,39 @@ const obtenirAvisVendeur = async (req, res) => {
                 COUNT(r.id)::int AS nombre_avis
          FROM seller_profiles s
          LEFT JOIN seller_reviews r ON r.seller_user_id = s.user_id
+           AND NOT EXISTS (
+             SELECT 1 FROM blocked_users b
+             WHERE (b.blocker_user_id = s.user_id AND b.blocked_user_id = r.reviewer_user_id)
+                OR (b.blocker_user_id = r.reviewer_user_id AND b.blocked_user_id = s.user_id)
+           )
          WHERE s.user_id = $1
+           AND COALESCE(s.moderation_status, 'legacy') IN ('legacy', 'approved')
          GROUP BY s.user_id`,
         [Number(userId)]
       ),
       pool.query(
         `SELECT r.id, r.note, r.commentaire, r.created_at,
-                u.nom, u.prenom,
-                COALESCE(
-                  NULLIF(u.profile_photo_url, ''),
-                  NULLIF(reviewer_media.profile_photo_url, ''),
-                  NULLIF(reviewer_seller.logo_url, '')
-                ) AS profile_photo_url
+                CASE WHEN COALESCE(reviewer_privacy.show_name, TRUE) THEN u.nom ELSE 'Utilisateur' END AS nom,
+                CASE WHEN COALESCE(reviewer_privacy.show_name, TRUE) THEN u.prenom ELSE NULL END AS prenom,
+                CASE
+                  WHEN reviewer_seller.id IS NOT NULL THEN COALESCE(NULLIF(reviewer_media.profile_photo_url, ''), NULLIF(reviewer_seller.logo_url, ''))
+                  WHEN COALESCE(reviewer_privacy.show_profile_photo, TRUE) THEN NULLIF(u.profile_photo_url, '')
+                  ELSE NULL
+                END AS profile_photo_url
          FROM seller_reviews r
+         JOIN seller_profiles target_seller ON target_seller.user_id = r.seller_user_id
          JOIN users u ON u.id = r.reviewer_user_id
          LEFT JOIN seller_profiles reviewer_seller ON reviewer_seller.user_id = u.id
          LEFT JOIN seller_profile_media reviewer_media
            ON reviewer_media.seller_profile_id = reviewer_seller.id
+         LEFT JOIN privacy_preferences reviewer_privacy ON reviewer_privacy.user_id = u.id
          WHERE r.seller_user_id = $1
+           AND NOT EXISTS (
+             SELECT 1 FROM blocked_users b
+             WHERE (b.blocker_user_id = target_seller.user_id AND b.blocked_user_id = r.reviewer_user_id)
+                OR (b.blocker_user_id = r.reviewer_user_id AND b.blocked_user_id = target_seller.user_id)
+           )
+           AND COALESCE(target_seller.moderation_status, 'legacy') IN ('legacy', 'approved')
          ORDER BY r.created_at DESC, r.id DESC
          LIMIT $2 OFFSET $3`,
         [Number(userId), limite, offset]
@@ -959,9 +1054,11 @@ const obtenirVendeursSuivis = async (req, res) => {
   try {
     const result = await pool.query(
       `SELECT seller_user_id
-       FROM seller_follows
-       WHERE follower_user_id = $1
-       ORDER BY created_at DESC`,
+       FROM seller_follows sf
+       JOIN seller_profiles s ON s.user_id = sf.seller_user_id
+       WHERE sf.follower_user_id = $1
+         AND COALESCE(s.moderation_status, 'legacy') IN ('legacy', 'approved')
+       ORDER BY sf.created_at DESC`,
       [userId]
     );
     const vendeurIds = result.rows.map((row) => row.seller_user_id);
@@ -970,6 +1067,7 @@ const obtenirVendeursSuivis = async (req, res) => {
       : (await pool.query(
           `${SELECT_VENDEURS_ANNUAIRE}
            WHERE s.user_id = ANY($2::int[])
+             AND COALESCE(s.moderation_status, 'legacy') IN ('legacy', 'approved')
            ORDER BY ARRAY_POSITION($2::int[], s.user_id)`,
           [userId, vendeurIds]
         )).rows.map((vendeur) => ({
@@ -1047,8 +1145,11 @@ const obtenirEtatSuiviVendeur = async (req, res) => {
 
   try {
     const seller = await pool.query(
-      "SELECT 1 FROM seller_profiles WHERE user_id = $1 LIMIT 1",
-      [sellerId]
+      `SELECT 1 FROM seller_profiles
+       WHERE user_id = $1
+         AND (COALESCE(moderation_status, 'legacy') IN ('legacy', 'approved') OR $2::boolean = FALSE)
+       LIMIT 1`,
+      [sellerId, req.method === "PUT"]
     );
     if (seller.rows.length === 0) {
       return res.status(404).json({ success: false, message: "Vendeur introuvable." });
@@ -1084,7 +1185,7 @@ const modifierSuiviVendeur = async (req, res) => {
 
   try {
     const seller = await pool.query(
-      "SELECT 1 FROM seller_profiles WHERE user_id = $1 LIMIT 1",
+      `SELECT moderation_status, interaction_visibility FROM seller_profiles WHERE user_id = $1 LIMIT 1`,
       [sellerId]
     );
     if (seller.rows.length === 0) {
@@ -1092,12 +1193,29 @@ const modifierSuiviVendeur = async (req, res) => {
     }
 
     if (req.method === "PUT") {
-      await pool.query(
-        `INSERT INTO seller_follows (follower_user_id, seller_user_id)
-         VALUES ($1, $2)
-         ON CONFLICT DO NOTHING`,
+      const relationBloquee = await pool.query(
+        `SELECT EXISTS (
+           SELECT 1 FROM blocked_users
+           WHERE (blocker_user_id = $1 AND blocked_user_id = $2)
+              OR (blocker_user_id = $2 AND blocked_user_id = $1)
+         ) AS blocked`,
         [followerId, sellerId]
       );
+      if (relationBloquee.rows[0]?.blocked) {
+        return res.status(403).json({ success: false, message: "Cette interaction n’est pas autorisée." });
+      }
+      const suivi = await pool.query(
+        `INSERT INTO seller_follows (follower_user_id, seller_user_id)
+         VALUES ($1, $2)
+         ON CONFLICT DO NOTHING RETURNING follower_user_id`,
+        [followerId, sellerId]
+      );
+      if (suivi.rowCount) {
+        signalerNotificationInterne({ recipientId: sellerId, actorId: followerId,
+          type: 'seller_new_follower', entityId: followerId,
+          metadata: { seller_user_id: sellerId },
+          dedupeKey: `follower:${sellerId}:${followerId}:${crypto.randomUUID()}` });
+      }
     } else {
       await pool.query(
         "DELETE FROM seller_follows WHERE follower_user_id = $1 AND seller_user_id = $2",
@@ -1154,7 +1272,8 @@ const obtenirPhotosVendeur = async (req, res) => {
        FROM products p
        INNER JOIN seller_profiles s ON s.user_id = p.user_id
        LEFT JOIN product_images pi ON pi.product_id = p.id
-       WHERE p.user_id = $1`,
+       WHERE p.user_id = $1
+         AND COALESCE(s.moderation_status, 'legacy') IN ('legacy', 'approved')`,
       [Number(userId)]
     );
 
@@ -1192,19 +1311,15 @@ const obtenirProduitsVendeur = async (req, res) => {
          p.description,
          p.created_at,
          (SELECT COUNT(*)::int FROM product_supports ps WHERE ps.product_id = p.id) AS soutiens,
-         (SELECT COUNT(*)::int FROM product_comments pc WHERE pc.product_id = p.id) AS commentaires,
+         (SELECT COUNT(*)::int FROM product_comments pc WHERE pc.product_id = p.id AND COALESCE((SELECT pp.comments_enabled FROM privacy_preferences pp WHERE pp.user_id = p.user_id), TRUE)) AS commentaires,
          (SELECT COUNT(*)::int FROM product_shares ps WHERE ps.product_id = p.id) AS partages,
          EXISTS (
            SELECT 1 FROM product_supports ps_me
            WHERE ps_me.product_id = p.id AND ps_me.user_id = $2
          ) AS a_soutenu,
-         u.nom,
-         u.prenom,
-         COALESCE(
-                NULLIF(u.profile_photo_url, ''),
-                NULLIF(m.profile_photo_url, ''),
-                NULLIF(s.logo_url, '')
-              ) AS profile_photo_url,
+         CASE WHEN COALESCE(owner_privacy.show_name, TRUE) THEN u.nom ELSE 'Utilisateur' END AS nom,
+         CASE WHEN COALESCE(owner_privacy.show_name, TRUE) THEN u.prenom ELSE NULL END AS prenom,
+         COALESCE(NULLIF(m.profile_photo_url, ''), NULLIF(s.logo_url, '')) AS profile_photo_url,
          s.nom_boutique,
          s.logo_url,
          s.localisation,
@@ -1231,8 +1346,10 @@ const obtenirProduitsVendeur = async (req, res) => {
        INNER JOIN seller_profiles s ON p.user_id = s.user_id
        LEFT JOIN product_images pi ON p.id = pi.product_id
        LEFT JOIN seller_profile_media m ON m.seller_profile_id = s.id
+       LEFT JOIN privacy_preferences owner_privacy ON owner_privacy.user_id = p.user_id
        WHERE p.user_id = $1
-       GROUP BY p.id, u.id, s.id, m.profile_photo_url
+         AND (COALESCE(s.moderation_status, 'legacy') IN ('legacy', 'approved') OR p.user_id = $2)
+       GROUP BY p.id, u.id, s.id, m.profile_photo_url, owner_privacy.show_name
        ORDER BY p.created_at DESC, p.id DESC`,
       [Number(userId), obtenirUserId(req)]
     );
@@ -1272,4 +1389,5 @@ module.exports = {
   obtenirVendeursSuivis,
   marquerActiviteSuivieCommeVue,
   obtenirProduitsVendeur,
+  modifierConfidentialiteProfessionnelle,
 };

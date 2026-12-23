@@ -14,6 +14,7 @@ const {
 } = require('../controllers/messageController');
 
 const protegerRoute = require('../middleware/authMiddleware');
+const messageRequestController = require('../controllers/messageRequestController');
 
 // Vérifie que conversationId est un entier positif.
 const validerConversationId = (req, res, next) => {
@@ -30,6 +31,11 @@ const validerConversationId = (req, res, next) => {
 };
 
 // Liste les conversations de l'utilisateur connecté.
+router.get('/requests', protegerRoute, messageRequestController.lister);
+router.post('/requests', protegerRoute, messageRequestController.creer);
+router.post('/requests/:id/:action', protegerRoute, messageRequestController.traiter);
+router.delete('/requests/:id', protegerRoute, messageRequestController.annuler);
+
 router.get(
   '/',
   protegerRoute,

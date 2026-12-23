@@ -22,7 +22,7 @@ const twilioEstConfigure = () => Boolean(
   )
 );
 
-const envoyerSmsCodeReinitialisation = async ({ telephone, code }) => {
+const envoyerSmsCodeReinitialisation = async ({ telephone, code, purpose = 'reset' }) => {
   const to = normaliserTelephoneE164(telephone);
 
   if (!to) {
@@ -38,7 +38,9 @@ const envoyerSmsCodeReinitialisation = async ({ telephone, code }) => {
   const endpoint = `https://api.twilio.com/2010-04-01/Accounts/${accountSid}/Messages.json`;
   const body = new URLSearchParams({
     To: to,
-    Body: `Ton code de réinitialisation Lubconnect est ${code}. Il expire dans 10 minutes. Ne le partage avec personne.`,
+    Body: purpose === 'verification'
+      ? `Ton code de vérification Luxea est ${code}. Il expire dans 10 minutes. Ne le partage avec personne.`
+      : `Ton code de réinitialisation Lubconnect est ${code}. Il expire dans 10 minutes. Ne le partage avec personne.`,
   });
 
   if (process.env.TWILIO_MESSAGING_SERVICE_SID) {

@@ -1,9 +1,9 @@
 const express = require("express");
 
 const {
-  creerBoutique,
   obtenirMaBoutique,
   modifierProfilBoutique,
+  modifierConfidentialiteProfessionnelle,
   modifierProfilAnnuaireVendeur,
   obtenirAnnuaireVendeurs,
   obtenirCampagnesDecouverteActives,
@@ -21,6 +21,17 @@ const {
 
 const protegerRoute = require("../middleware/authMiddleware");
 const protegerRouteOptionnelle = require("../middleware/authMiddlewareOptionnelle");
+const protegerModerateur = require("../middleware/sellerModeratorMiddleware");
+const {
+  obtenirBoutiquesEnAttente,
+  traiterModerationBoutique,
+  renvoyerBoutiqueEnModeration,
+} = require("../controllers/sellerModerationController");
+const {
+  creerBoutiqueComplete,
+  genererUrlsPresigneesCreation,
+  obtenirConditionsVendeur,
+} = require("../services/sellerOnboarding");
 
 const router = express.Router();
 
@@ -41,6 +52,9 @@ const verifierCorpsRequete = (req, res, next) => {
   next();
 };
 
+// Conditions vendeurs publiées par configuration; aucune condition légale n’est inventée ici.
+router.get("/terms", obtenirConditionsVendeur);
+
 // CRÉER UNE BOUTIQUE
 // Authentification obligatoire
 
@@ -49,7 +63,24 @@ router.post(
   "/",
   protegerRoute,
   verifierCorpsRequete,
-  creerBoutique
+  creerBoutiqueComplete
+);
+
+router.post(
+  "/onboarding/images/presigned-urls",
+  protegerRoute,
+  verifierCorpsRequete,
+  genererUrlsPresigneesCreation
+);
+
+// Modération accessible uniquement aux identifiants configurés dans SELLER_MODERATOR_USER_IDS.
+router.get("/moderation/pending", protegerRoute, protegerModerateur, obtenirBoutiquesEnAttente);
+router.patch(
+  "/moderation/:sellerId",
+  protegerRoute,
+  protegerModerateur,
+  verifierCorpsRequete,
+  traiterModerationBoutique,
 );
 
 // =====================================================
@@ -64,6 +95,8 @@ router.get(
 );
 
 router.patch("/me/profile", protegerRoute, verifierCorpsRequete, modifierProfilBoutique);
+router.patch("/me/privacy-settings", protegerRoute, verifierCorpsRequete, modifierConfidentialiteProfessionnelle);
+router.post("/me/moderation/resubmit", protegerRoute, renvoyerBoutiqueEnModeration);
 router.patch("/me/directory-profile", protegerRoute, verifierCorpsRequete, modifierProfilAnnuaireVendeur);
 router.get("/directory", protegerRoute, obtenirAnnuaireVendeurs);
 router.get(
