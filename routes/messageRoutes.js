@@ -11,6 +11,9 @@ const {
   enregistrerPhotoMessage,
   marquerMessagesRecus,
   marquerMessagesLus,
+  masquerMessage,
+  ajouterReaction,
+  retirerReaction,
 } = require('../controllers/messageController');
 
 const protegerRoute = require('../middleware/authMiddleware');
@@ -47,6 +50,27 @@ router.post(
   '/conversation',
   protegerRoute,
   obtenirOuCreerConversation
+);
+
+router.delete(
+  '/conversation/:conversationId/messages/:messageId',
+  protegerRoute,
+  validerConversationId,
+  masquerMessage
+);
+
+router.post(
+  '/conversation/:conversationId/messages/:messageId/reactions',
+  protegerRoute,
+  validerConversationId,
+  ajouterReaction
+);
+
+router.delete(
+  '/conversation/:conversationId/messages/:messageId/reactions',
+  protegerRoute,
+  validerConversationId,
+  retirerReaction
 );
 
 // Prépare un transfert direct et signé vers R2 pour une photo de message.

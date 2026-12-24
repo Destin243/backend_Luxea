@@ -8,6 +8,7 @@ const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const r2 = require('../config/r2');
 const PUBLIC_URL = process.env.R2_PUBLIC_URL?.replace(/\/+$/, '');
 const { signalerNotificationInterne } = require('../services/notificationService');
+const { diffuserMessage, diffuserConversation } = require('../services/messageRealtime');
 
 const urlPubliquePhoto = (url) => {
   if (typeof url !== 'string' || !url.trim()) return null;
@@ -377,6 +378,9 @@ const envoyerMessage = async (req, res) => {
     const produitId = req.body.produit_id == null
       ? null
       : Number(req.body.produit_id);
+    const replyToMessageId = req.body.reply_to_message_id == null
+      ? null
+      : Number(req.body.reply_to_message_id);
 
     if (
       produitId !== null &&
@@ -386,6 +390,13 @@ const envoyerMessage = async (req, res) => {
         success: false,
         message: 'Identifiant du produit invalide.',
       });
+    }
+
+    if (
+      replyToMessageId !== null &&
+      (!Number.isSafeInteger(replyToMessageId) || replyToMessageId <= 0)
+    ) {
+      return res.status(400).json({ success: false, message: 'Référence de réponse invalide.' });
     }
 
     if (typeof contenu !== 'string') {
@@ -436,6 +447,21 @@ const envoyerMessage = async (req, res) => {
       });
     }
 
+    if (replyToMessageId !== null) {
+      const messageOrigine = await pool.query(
+        `SELECT id FROM messages
+         WHERE id = $1 AND conversation_id = $2
+           AND NOT EXISTS (
+             SELECT 1 FROM message_hidden_for hidden
+             WHERE hidden.message_id = messages.id AND hidden.user_id = $3
+           )`,
+        [replyToMessageId, Number(conversationId), userId]
+      );
+      if (!messageOrigine.rowCount) {
+        return res.status(404).json({ success: false, message: 'Message de réponse introuvable dans cette conversation.' });
+      }
+    }
+
     const destinataireId = Number(conversation.rows[0].user1_id) === userId
       ? Number(conversation.rows[0].user2_id) : Number(conversation.rows[0].user1_id);
     const sellerRules = await pool.query(
@@ -473,9 +499,10 @@ const envoyerMessage = async (req, res) => {
         conversation_id,
         sender_id,
         contenu,
-        produit_id
+        produit_id,
+        reply_to_message_id
       )
-      VALUES ($1, $2, $3, $4)
+      VALUES ($1, $2, $3, $4, $5)
       RETURNING
         id,
         conversation_id,
@@ -484,14 +511,17 @@ const envoyerMessage = async (req, res) => {
         type,
         image_url,
         produit_id,
+        reply_to_message_id,
         created_at,
         lu,
         delivered_at,
         read_at,
         CASE WHEN lu THEN 'read' ELSE 'sent' END AS status
       `,
-      [Number(conversationId), userId, contenuNettoye, produitId]
+      [Number(conversationId), userId, contenuNettoye, produitId, replyToMessageId]
     );
+
+    diffuserMessage(Number(conversationId), userId, result.rows[0]);
 
     pool.query('SELECT 1 FROM seller_profiles WHERE user_id = $1 LIMIT 1', [destinataireId])
       .then((profil) => signalerNotificationInterne({
@@ -579,18 +609,24 @@ const obtenirMessages = async (req, res) => {
       [userId]
     );
 
-    // À la lecture du fil, les messages entrants sont reçus et lus.
-    await client.query(
-      `
-      UPDATE messages
-      SET
-        delivered_at = COALESCE(delivered_at, NOW()),
-        lu = TRUE,
-        read_at = COALESCE(read_at, NOW())
-      WHERE conversation_id = $1 AND sender_id <> $2
-      `,
-      [Number(conversationId), userId]
-    );
+    const marquerLus = req.query.mark_read !== 'false';
+    if (marquerLus) {
+      await client.query(
+        `UPDATE messages
+         SET delivered_at = COALESCE(delivered_at, NOW()),
+             lu = TRUE,
+             read_at = COALESCE(read_at, NOW())
+         WHERE conversation_id = $1 AND sender_id <> $2`,
+        [Number(conversationId), userId]
+      );
+    } else {
+      await client.query(
+        `UPDATE messages
+         SET delivered_at = COALESCE(delivered_at, NOW())
+         WHERE conversation_id = $1 AND sender_id <> $2`,
+        [Number(conversationId), userId]
+      );
+    }
 
     // Le retour inclut les accusés de réception et le produit joint éventuel.
     const result = await client.query(
@@ -603,6 +639,7 @@ const obtenirMessages = async (req, res) => {
         m.type,
         m.image_url,
         m.produit_id,
+        m.reply_to_message_id,
         m.created_at,
         CASE WHEN COALESCE(receipt_privacy.read_receipts_enabled, TRUE) THEN m.lu ELSE FALSE END AS lu,
         m.delivered_at,
@@ -624,7 +661,31 @@ const obtenirMessages = async (req, res) => {
             ORDER BY pi.position ASC, pi.id ASC
             LIMIT 1
           )
-        ) END AS produit
+        ) END AS produit,
+        CASE WHEN reply.id IS NULL OR EXISTS (
+          SELECT 1 FROM message_hidden_for hidden_reply
+          WHERE hidden_reply.message_id = reply.id AND hidden_reply.user_id = $2
+        ) THEN NULL ELSE jsonb_build_object(
+          'id', reply.id,
+          'contenu', reply.contenu,
+          'sender_id', reply.sender_id,
+          'sender_name', CASE WHEN COALESCE(reply_privacy.show_name, TRUE)
+            THEN concat_ws(' ', reply_user.prenom, reply_user.nom) ELSE 'Utilisateur' END
+        ) END AS reply_to,
+        COALESCE((
+          SELECT jsonb_agg(jsonb_build_object(
+            'reaction', grouped.reaction,
+            'count', grouped.count,
+            'reacted_by_me', grouped.reacted_by_me
+          ) ORDER BY grouped.reaction)
+          FROM (
+            SELECT mr.reaction, COUNT(*)::INTEGER AS count,
+                   BOOL_OR(mr.user_id = $2) AS reacted_by_me
+            FROM message_reactions mr
+            WHERE mr.message_id = m.id
+            GROUP BY mr.reaction
+          ) grouped
+        ), '[]'::jsonb) AS reactions
       FROM messages m
       JOIN users u ON u.id = m.sender_id
       JOIN conversations c ON c.id = m.conversation_id
@@ -632,7 +693,14 @@ const obtenirMessages = async (req, res) => {
       LEFT JOIN privacy_preferences receipt_privacy
         ON receipt_privacy.user_id = CASE WHEN c.user1_id = m.sender_id THEN c.user2_id ELSE c.user1_id END
       LEFT JOIN products p ON p.id = m.produit_id
+      LEFT JOIN messages reply ON reply.id = m.reply_to_message_id
+      LEFT JOIN users reply_user ON reply_user.id = reply.sender_id
+      LEFT JOIN privacy_preferences reply_privacy ON reply_privacy.user_id = reply.sender_id
       WHERE m.conversation_id = $1
+        AND NOT EXISTS (
+          SELECT 1 FROM message_hidden_for hidden
+          WHERE hidden.message_id = m.id AND hidden.user_id = $2
+        )
       ORDER BY m.created_at ASC, m.id ASC
       `,
       [Number(conversationId)]
@@ -737,6 +805,107 @@ const marquerMessagesLus = async (req, res) => {
   }
 };
 
+const masquerMessage = async (req, res) => {
+  const userId = obtenirUserId(req);
+  const conversationId = Number(req.params.conversationId);
+  const messageId = Number(req.params.messageId);
+  if (userId === null) {
+    return res.status(401).json({ success: false, message: 'Authentification invalide.' });
+  }
+  if (!estIdValide(req.params.messageId)) {
+    return res.status(400).json({ success: false, message: 'Identifiant de message invalide.' });
+  }
+  try {
+    if (!await verifierParticipation(conversationId, userId)) {
+      return res.status(403).json({ success: false, message: 'Accès à cette conversation refusé.' });
+    }
+    const result = await pool.query(
+      `INSERT INTO message_hidden_for (message_id, user_id)
+       SELECT id, $3 FROM messages
+       WHERE id = $1 AND conversation_id = $2
+       ON CONFLICT (message_id, user_id) DO NOTHING
+       RETURNING message_id`,
+      [messageId, conversationId, userId]
+    );
+    if (!result.rowCount) {
+      const exists = await pool.query(
+        'SELECT 1 FROM messages WHERE id = $1 AND conversation_id = $2',
+        [messageId, conversationId]
+      );
+      if (!exists.rowCount) {
+        return res.status(404).json({ success: false, message: 'Message introuvable.' });
+      }
+    }
+    diffuserConversation(conversationId, { type: 'message_update' }, userId);
+    return res.status(200).json({ success: true });
+  } catch (error) {
+    return gererErreurServeur(res, 'Erreur masquage message', error);
+  }
+};
+
+const REACTIONS_MESSAGE = new Set(['❤️', '👍', '😂', '😮', '😢', '🙏']);
+
+const ajouterReaction = async (req, res) => {
+  const userId = obtenirUserId(req);
+  const conversationId = Number(req.params.conversationId);
+  const messageId = Number(req.params.messageId);
+  const reaction = req.body?.reaction;
+  if (userId === null) {
+    return res.status(401).json({ success: false, message: 'Authentification invalide.' });
+  }
+  if (!estIdValide(req.params.messageId) || !REACTIONS_MESSAGE.has(reaction)) {
+    return res.status(400).json({ success: false, message: 'Réaction invalide.' });
+  }
+  try {
+    if (!await verifierParticipation(conversationId, userId)) {
+      return res.status(403).json({ success: false, message: 'Accès à cette conversation refusé.' });
+    }
+    const result = await pool.query(
+      `INSERT INTO message_reactions (message_id, user_id, reaction)
+       SELECT id, $3, $4 FROM messages
+       WHERE id = $1 AND conversation_id = $2
+       ON CONFLICT (message_id, user_id)
+       DO UPDATE SET reaction = EXCLUDED.reaction, created_at = NOW()
+       RETURNING message_id, user_id, reaction`,
+      [messageId, conversationId, userId, reaction]
+    );
+    if (!result.rowCount) {
+      return res.status(404).json({ success: false, message: 'Message introuvable.' });
+    }
+    diffuserConversation(conversationId, { type: 'message_update' }, userId);
+    return res.status(200).json({ success: true, reaction: result.rows[0] });
+  } catch (error) {
+    return gererErreurServeur(res, 'Erreur ajout réaction', error);
+  }
+};
+
+const retirerReaction = async (req, res) => {
+  const userId = obtenirUserId(req);
+  const conversationId = Number(req.params.conversationId);
+  const messageId = Number(req.params.messageId);
+  if (userId === null) {
+    return res.status(401).json({ success: false, message: 'Authentification invalide.' });
+  }
+  if (!estIdValide(req.params.messageId)) {
+    return res.status(400).json({ success: false, message: 'Identifiant de message invalide.' });
+  }
+  try {
+    if (!await verifierParticipation(conversationId, userId)) {
+      return res.status(403).json({ success: false, message: 'Accès à cette conversation refusé.' });
+    }
+    await pool.query(
+      `DELETE FROM message_reactions mr USING messages m
+       WHERE mr.message_id = m.id AND mr.message_id = $1
+         AND mr.user_id = $2 AND m.conversation_id = $3`,
+      [messageId, userId, conversationId]
+    );
+    diffuserConversation(conversationId, { type: 'message_update' }, userId);
+    return res.status(200).json({ success: true });
+  } catch (error) {
+    return gererErreurServeur(res, 'Erreur retrait réaction', error);
+  }
+};
+
 // ======================================================
 // PHOTOS DE MESSAGE (TRANSFERT DIRECT VERS R2)
 // ======================================================
@@ -829,6 +998,7 @@ const enregistrerPhotoMessage = async (req, res) => {
                  produit_id, created_at, lu, delivered_at, read_at`,
       [conversationId, userId, imageUrl, produitId]
     );
+    diffuserMessage(conversationId, userId, result.rows[0]);
     return res.status(201).json({
       success: true,
       message: { ...result.rows[0], status: 'sent' },
@@ -851,4 +1021,7 @@ module.exports = {
   enregistrerPhotoMessage,
   marquerMessagesRecus,
   marquerMessagesLus,
+  masquerMessage,
+  ajouterReaction,
+  retirerReaction,
 };

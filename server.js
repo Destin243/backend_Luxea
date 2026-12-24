@@ -1,6 +1,7 @@
 require("dotenv").config();
 
 const express = require("express");
+const http = require("http");
 const helmet = require("helmet");
 const rateLimit = require("express-rate-limit");
 const path = require("path");
@@ -19,6 +20,7 @@ const supportRoutes = require('./routes/supportRoutes');
 const legalRoutes = require('./routes/legalRoutes');
 const { nettoyerUploadsExpires } = require("./services/sellerOnboarding");
 const { supprimerComptesExpires } = require('./controllers/accountLifecycleController');
+const { attacherMessageRealtime } = require('./services/messageRealtime');
 
 const app = express();
 
@@ -153,7 +155,9 @@ const demarrerServeur = async () => {
     }, 60 * 60 * 1000);
     nettoyageComptes.unref();
     supprimerComptesExpires().catch((error) => console.error('Suppression programmée de comptes échouée :', error.message));
-    app.listen(PORT, () => {
+    const serveurHttp = http.createServer(app);
+    attacherMessageRealtime(serveurHttp);
+    serveurHttp.listen(PORT, () => {
       console.log(`Serveur démarré sur le port ${PORT} (${NODE_ENV})`);
     });
   } catch (error) {

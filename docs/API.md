@@ -149,6 +149,9 @@ Toutes ces routes demandent un jeton JWT.
 | `POST /conversation/:conversationId/photos` | `key` après transfert direct vers R2; `produit_id` facultatif | `201`, `message` avec `image_url` |
 | `POST /conversation/:conversationId/delivered` | Aucun | `200`, nombre de messages acquittés |
 | `POST /conversation/:conversationId/read` | Aucun | `200`, nombre de messages lus |
+| `DELETE /conversation/:conversationId/messages/:messageId` | Aucun | `200`, masque le message dans la boîte de réception de l'utilisateur courant |
+| `POST /conversation/:conversationId/messages/:messageId/reactions` | `reaction` | `200`, ajoute/remplace la réaction de l'utilisateur courant |
+| `DELETE /conversation/:conversationId/messages/:messageId/reactions` | Aucun | `200`, retire la réaction de l'utilisateur courant |
 
 Seuls les participants peuvent accéder aux routes d’un fil. La liste conserve les champs historiques et renvoie aussi `profile_photo_url`, `dernier_sender_id`, `last_seen_at` et `is_online`. L’activité est mise à jour lors du chargement de la liste ou d’un fil; `is_online` signifie une activité dans les deux dernières minutes. Les messages renvoient `type`, `image_url`, `produit_id`, `delivered_at`, `read_at`, `status` et, si présent, un objet `produit` avec sa description et sa première image. Le `GET` historique garde son comportement historique et marque les messages entrants comme reçus et lus.
 
@@ -157,6 +160,14 @@ Chaque élément de `GET /api/messages/` fournit aussi `autre_user_id` et `is_se
 Pour une photo, l’API crée une URL R2 limitée à l’utilisateur et à la conversation. Le client fait un `PUT` direct vers `uploadUrl`, puis confirme la clé avec la route `/photos`; seuls JPEG, PNG et WebP jusqu’à 10 Mo sont acceptés.
 
 La migration `20261130_message_attachments_receipts_presence.sql` ajoute les champs de pièces jointes, accusés et présence, sans supprimer ni renommer les colonnes existantes (`contenu`, `lu`).
+
+Les messages texte acceptent aussi `reply_to_message_id`. Le serveur vérifie que le message cité appartient à la même conversation et qu'il est visible pour l'utilisateur. `GET /conversation/:conversationId` renvoie `reply_to` et l'agrégat des réactions. `GET` marque les messages lus par défaut; `?mark_read=false` ne fait qu'accuser leur réception. Cette option permet au client de laisser les messages non lus pendant que l'utilisateur consulte l'historique.
+
+Une connexion WebSocket authentifiée est disponible sur `/api/messages/ws?conversationId=<id>` avec `Authorization: Bearer <JWT>`. Le serveur valide le JWT, la session active, la participation au fil et les blocages avant l'upgrade. Les événements client acceptés sont `{"type":"typing","active":true|false}`; le serveur limite leur fréquence et ne les transmet qu'aux autres participants. Les événements serveur `typing`, `message` et `message_update` ne sont envoyés qu'aux clients autorisés du fil. Le client se reconnecte avec délai progressif et recharge l'historique HTTP après reconnexion.
+
+Le relais WebSocket conserve les connexions en mémoire dans chaque processus Node.js. Pour diffuser instantanément entre plusieurs instances, il faudra le relier à un pub/sub partagé; le rechargement HTTP du client reste le mécanisme de resynchronisation.
+
+La migration `20261224_message_interactions_realtime.sql` ajoute les références de réponse, les masquages par utilisateur et les réactions. Le masquage est uniquement « pour moi »; il ne supprime pas le message chez les autres participants.
 
 ## Routes de diagnostic
 

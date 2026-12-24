@@ -45,7 +45,20 @@ router.post(
   finaliserPublication
 );
 
-// Soutenir une publication
+// Soutenir ou retirer le soutien d'une publication.
+// POST reste disponible pour compatibilité avec les anciennes versions mobiles.
+router.put(
+  "/:id/soutien",
+  protegerRoute,
+  validerProduitId,
+  soutenirProduit
+);
+router.delete(
+  "/:id/soutien",
+  protegerRoute,
+  validerProduitId,
+  soutenirProduit
+);
 router.post(
   "/:id/soutien",
   protegerRoute,

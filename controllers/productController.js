@@ -30,7 +30,23 @@ const interactionVendeurAutorisee = async (actorId, sellerId) => {
 const urlPubliquePhoto = (url) => {
   if (typeof url !== 'string' || !url.trim()) return null;
   const valeur = url.trim();
-  if (/^https?:\/\//i.test(valeur)) return valeur;
+  if (/^https?:\/\//i.test(valeur)) {
+    try {
+      const parsed = new URL(valeur);
+      // Les anciennes publications peuvent contenir l'endpoint S3 privé de R2
+      // au lieu du domaine de lecture publique du bucket.
+      if (parsed.hostname.endsWith('.r2.cloudflarestorage.com') && PUBLIC_URL) {
+        let key = decodeURIComponent(parsed.pathname.replace(/^\/+/, ''));
+        if (BUCKET_NAME && key.startsWith(`${BUCKET_NAME}/`)) {
+          key = key.slice(BUCKET_NAME.length + 1);
+        }
+        return key ? `${PUBLIC_URL}/${key}` : null;
+      }
+    } catch (_) {
+      return valeur;
+    }
+    return valeur;
+  }
   return PUBLIC_URL ? `${PUBLIC_URL}/${valeur.replace(/^\/+/, '')}` : null;
 };
 
@@ -461,6 +477,10 @@ const obtenirProduits = async (req, res) => {
 
     const produits = result.rows.map((produit) => ({
       ...produit,
+      images: (Array.isArray(produit.images) ? produit.images : []).map((image) => ({
+        ...image,
+        image_url: urlPubliquePhoto(image.image_url),
+      })),
       profile_photo_url: urlPubliquePhoto(produit.profile_photo_url),
     }));
     const total = totalResult.rows[0].total;
@@ -557,7 +577,11 @@ const soutenirProduit = async (req, res) => {
        ) AS blocked`,
       [userId, produit.rows[0].user_id]
     );
-    if (relationBloquee.rows[0]?.blocked && soutien.rows.length === 0) {
+    if (
+      relationBloquee.rows[0]?.blocked &&
+      soutien.rows.length === 0 &&
+      req.method !== 'DELETE'
+    ) {
       await client.query('ROLLBACK');
       transactionCommencee = false;
       return res.status(403).json({
@@ -566,9 +590,15 @@ const soutenirProduit = async (req, res) => {
       });
     }
 
-    let aSoutenu;
+    const doitSoutenir = req.method === 'PUT'
+      ? true
+      : req.method === 'DELETE'
+        ? false
+        : soutien.rows.length === 0;
+    let aSoutenu = soutien.rows.length > 0;
+    let nouveauSoutien = false;
 
-    if (soutien.rows.length > 0) {
+    if (soutien.rows.length > 0 && !doitSoutenir) {
       await client.query(
         `
         DELETE FROM product_supports
@@ -579,8 +609,7 @@ const soutenirProduit = async (req, res) => {
       );
 
       aSoutenu = false;
-
-    } else {
+    } else if (soutien.rows.length === 0 && doitSoutenir) {
       if (!await interactionVendeurAutorisee(userId, Number(produit.rows[0].user_id))) {
         await client.query('ROLLBACK');
         transactionCommencee = false;
@@ -595,6 +624,7 @@ const soutenirProduit = async (req, res) => {
       );
 
       aSoutenu = true;
+      nouveauSoutien = true;
     }
 
     const compteur = await client.query(
@@ -609,7 +639,7 @@ const soutenirProduit = async (req, res) => {
     await client.query('COMMIT');
     transactionCommencee = false;
 
-    if (aSoutenu) {
+    if (nouveauSoutien) {
       signalerNotificationInterne({ recipientId: Number(produit.rows[0].user_id), actorId: userId,
         type: 'support', entityId: productId, metadata: { product_id: productId }, dedupeKey: `support:${productId}:${userId}:${crypto.randomUUID()}` });
     }
