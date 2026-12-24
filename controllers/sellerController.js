@@ -25,7 +25,21 @@ const { signalerNotificationInterne } = require("../services/notificationService
 const urlPubliquePhotoProfil = (url) => {
   if (typeof url !== "string" || !url.trim()) return null;
   const valeur = url.trim();
-  if (/^https?:\/\//i.test(valeur)) return valeur;
+  if (/^https?:\/\//i.test(valeur)) {
+    try {
+      const parsed = new URL(valeur);
+      if (parsed.hostname.endsWith(".r2.cloudflarestorage.com") && PUBLIC_URL) {
+        let key = decodeURIComponent(parsed.pathname.replace(/^\/+/, ""));
+        if (BUCKET_NAME && key.startsWith(`${BUCKET_NAME}/`)) {
+          key = key.slice(BUCKET_NAME.length + 1);
+        }
+        return key ? `${PUBLIC_URL}/${key}` : null;
+      }
+    } catch (_) {
+      return valeur;
+    }
+    return valeur;
+  }
   return PUBLIC_URL ? `${PUBLIC_URL}/${valeur.replace(/^\/+/, "")}` : null;
 };
 const FORMATS_IMAGE = {
@@ -1360,6 +1374,11 @@ const obtenirProduitsVendeur = async (req, res) => {
       total: result.rows.length,
       products: result.rows.map((produit) => ({
         ...produit,
+        images: (Array.isArray(produit.images) ? produit.images : []).map((image) => ({
+          ...image,
+          image_url: urlPubliquePhotoProfil(image.image_url),
+        })),
+        cover_image_url: urlPubliquePhotoProfil(produit.cover_image_url),
         profile_photo_url: urlPubliquePhotoProfil(produit.profile_photo_url),
       })),
     });
