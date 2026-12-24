@@ -184,9 +184,11 @@ const genererUrlsPresignees = async (req, res) => {
 };
 
 const finaliserPublication = async (req, res) => {
-  const client = await pool.connect();
+  let client;
+  let transactionDemarree = false;
 
   try {
+    client = await pool.connect();
     const userId = obtenirUserId(req);
 
     if (userId === null) {
@@ -270,14 +272,10 @@ const finaliserPublication = async (req, res) => {
     }
 
     // Vérifier la présence réelle des images dans R2
-    for (const key of imageKeys) {
-      const resultat = await r2.send(
-        new HeadObjectCommand({
-          Bucket: BUCKET_NAME,
-          Key: key,
-        })
-      );
-
+    const resultatsImages = await Promise.all(imageKeys.map((key) =>
+      r2.send(new HeadObjectCommand({ Bucket: BUCKET_NAME, Key: key }))
+    ));
+    for (const resultat of resultatsImages) {
       if (
         !["image/jpeg", "image/png", "image/webp"].includes(
           resultat.ContentType
@@ -292,6 +290,7 @@ const finaliserPublication = async (req, res) => {
 
     // Début de la transaction PostgreSQL
     await client.query("BEGIN");
+    transactionDemarree = true;
 
     const produit = await client.query(
       `INSERT INTO products (user_id, description, image_url)
@@ -315,6 +314,7 @@ const finaliserPublication = async (req, res) => {
     }
 
     await client.query("COMMIT");
+    transactionDemarree = false;
 
     pool.query('SELECT follower_user_id FROM seller_follows WHERE seller_user_id = $1', [userId])
       .then(({ rows }) => rows.forEach(({ follower_user_id }) => signalerNotificationInterne({
@@ -336,7 +336,13 @@ const finaliserPublication = async (req, res) => {
     });
 
   } catch (error) {
-    await client.query("ROLLBACK");
+    if (transactionDemarree && client) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        console.error("Erreur rollback publication :", rollbackError);
+      }
+    }
 
     console.error("Erreur finalisation publication :", error);
 
@@ -346,7 +352,7 @@ const finaliserPublication = async (req, res) => {
     });
 
   } finally {
-    client.release();
+    client?.release();
   }
 };
 
