@@ -759,6 +759,12 @@ const ajouterCommentaire = async (req, res) => {
     }
 
     const commentaireNettoye = commentaire.trim();
+    const parentId = req.body?.parent_comment_id == null
+      ? null
+      : Number(req.body.parent_comment_id);
+    if (parentId !== null && (!Number.isSafeInteger(parentId) || parentId < 1)) {
+      return res.status(400).json({ success: false, message: 'Commentaire parent invalide.' });
+    }
 
     if (commentaireNettoye.length === 0) {
       return res.status(400).json({
@@ -807,26 +813,23 @@ const ajouterCommentaire = async (req, res) => {
       return res.status(403).json({ success: false, message: 'Ce vendeur limite actuellement les interactions.' });
     }
 
+    if (parentId !== null) {
+      const parent = await pool.query(
+        'SELECT id FROM product_comments WHERE id=$1 AND product_id=$2',
+        [parentId, productId]
+      );
+      if (!parent.rowCount) {
+        return res.status(404).json({ success: false, message: 'Commentaire parent introuvable.' });
+      }
+    }
+
     const result = await pool.query(
       `
-      INSERT INTO product_comments (
-        product_id,
-        user_id,
-        commentaire
-      )
-      VALUES ($1, $2, $3)
-      RETURNING
-        id,
-        product_id,
-        user_id,
-        commentaire,
-        created_at
+      INSERT INTO product_comments (product_id, user_id, commentaire, parent_comment_id)
+      VALUES ($1, $2, $3, $4)
+      RETURNING id, product_id, user_id, commentaire, parent_comment_id, created_at
       `,
-      [
-        productId,
-        userId,
-        commentaireNettoye,
-      ]
+      [productId, userId, commentaireNettoye, parentId]
     );
 
     signalerNotificationInterne({ recipientId: Number(produit.rows[0].user_id), actorId: userId,
@@ -860,6 +863,51 @@ const ajouterCommentaire = async (req, res) => {
 // RÉCUPÉRER LES COMMENTAIRES
 // =====================================================
 
+const modifierCommentaire = async (req, res) => {
+  const userId = obtenirUserId(req);
+  const productId = obtenirProductId(req);
+  const commentId = Number(req.params.commentId);
+  const texte = req.body?.commentaire;
+  if (productId === null || !Number.isSafeInteger(commentId) || commentId < 1) {
+    return res.status(400).json({ success: false, message: 'Identifiant de commentaire invalide.' });
+  }
+  if (typeof texte !== 'string' || !texte.trim() || texte.trim().length > LONGUEUR_MAX_COMMENTAIRE) {
+    return res.status(400).json({ success: false, message: `Le commentaire doit contenir entre 1 et ${LONGUEUR_MAX_COMMENTAIRE} caractères.` });
+  }
+  try {
+    const result = await pool.query(
+      `UPDATE product_comments SET commentaire=$1, updated_at=NOW()
+       WHERE id=$2 AND product_id=$3 AND user_id=$4
+       RETURNING id, product_id, user_id, commentaire, parent_comment_id, created_at, updated_at`,
+      [texte.trim(), commentId, productId, userId]
+    );
+    if (!result.rowCount) return res.status(404).json({ success: false, message: 'Commentaire introuvable ou non modifiable.' });
+    return res.json({ success: true, comment: result.rows[0] });
+  } catch (error) {
+    return gererErreurServeur(res, 'Erreur modification commentaire', error);
+  }
+};
+
+const supprimerCommentaire = async (req, res) => {
+  const userId = obtenirUserId(req);
+  const productId = obtenirProductId(req);
+  const commentId = Number(req.params.commentId);
+  if (productId === null || !Number.isSafeInteger(commentId) || commentId < 1) {
+    return res.status(400).json({ success: false, message: 'Identifiant de commentaire invalide.' });
+  }
+  try {
+    const result = await pool.query(
+      'DELETE FROM product_comments WHERE id=$1 AND product_id=$2 AND user_id=$3 RETURNING id',
+      [commentId, productId, userId]
+    );
+    if (!result.rowCount) return res.status(404).json({ success: false, message: 'Commentaire introuvable ou non supprimable.' });
+    const count = await pool.query('SELECT COUNT(*)::int AS commentaires FROM product_comments WHERE product_id=$1', [productId]);
+    return res.json({ success: true, commentaires: count.rows[0].commentaires });
+  } catch (error) {
+    return gererErreurServeur(res, 'Erreur suppression commentaire', error);
+  }
+};
+
 const obtenirCommentaires = async (req, res) => {
   const productId = obtenirProductId(req);
 
@@ -870,6 +918,12 @@ const obtenirCommentaires = async (req, res) => {
     });
   }
 
+  const limit = req.query.limit === undefined ? 30 : Number(req.query.limit);
+  const offset = req.query.offset === undefined ? 0 : Number(req.query.offset);
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || !Number.isSafeInteger(offset) || offset < 0) {
+    return res.status(400).json({ success: false, message: 'Paramètres limit ou offset invalides.' });
+  }
+
   try {
     const result = await pool.query(
       `
@@ -878,7 +932,9 @@ const obtenirCommentaires = async (req, res) => {
         pc.product_id,
         pc.user_id,
         pc.commentaire,
+        pc.parent_comment_id,
         pc.created_at,
+        pc.updated_at,
         CASE WHEN COALESCE(author_privacy.show_name, TRUE) THEN u.nom ELSE 'Utilisateur' END AS nom,
         CASE WHEN COALESCE(author_privacy.show_name, TRUE) THEN u.prenom ELSE NULL END AS prenom,
         CASE
@@ -908,9 +964,26 @@ const obtenirCommentaires = async (req, res) => {
         )
 
       ORDER BY pc.created_at ASC, pc.id ASC
+      LIMIT $2 OFFSET $3
       `,
+      [productId, limit, offset]
+    );
+    const totalResult = await pool.query(
+      `SELECT COUNT(*)::int AS total
+       FROM product_comments pc
+       INNER JOIN products product ON product.id = pc.product_id
+       LEFT JOIN privacy_preferences owner_privacy ON owner_privacy.user_id = product.user_id
+       WHERE pc.product_id = $1
+         AND COALESCE(owner_privacy.comments_enabled, TRUE) = TRUE
+         AND NOT EXISTS (
+           SELECT 1 FROM blocked_users b
+           WHERE (b.blocker_user_id = product.user_id AND b.blocked_user_id = pc.user_id)
+              OR (b.blocker_user_id = pc.user_id AND b.blocked_user_id = product.user_id)
+         )`,
       [productId]
     );
+    const total = totalResult.rows[0].total;
+    const nextOffset = offset + result.rows.length;
 
     return res.status(200).json({
       success: true,
@@ -918,6 +991,11 @@ const obtenirCommentaires = async (req, res) => {
         ...commentaire,
         profile_photo_url: urlPubliquePhoto(commentaire.profile_photo_url),
       })),
+      total,
+      limit,
+      offset,
+      next_offset: nextOffset,
+      has_more: nextOffset < total,
     });
 
   } catch (error) {
@@ -939,6 +1017,8 @@ module.exports = {
   enregistrerPartageProduit,
   ajouterCommentaire,
   obtenirCommentaires,
+  modifierCommentaire,
+  supprimerCommentaire,
   genererUrlsPresignees,
   finaliserPublication,
 };

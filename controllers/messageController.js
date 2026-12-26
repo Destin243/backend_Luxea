@@ -703,7 +703,7 @@ const obtenirMessages = async (req, res) => {
         )
       ORDER BY m.created_at ASC, m.id ASC
       `,
-      [Number(conversationId)]
+      [Number(conversationId), userId]
     );
 
     await client.query('COMMIT');

@@ -7,6 +7,8 @@ const {
   enregistrerPartageProduit,
   ajouterCommentaire,
   obtenirCommentaires,
+  modifierCommentaire,
+  supprimerCommentaire,
   genererUrlsPresignees,
   finaliserPublication,
 } = require("../controllers/productController");
@@ -87,6 +89,18 @@ router.post(
   protegerRoute,
   validerProduitId,
   ajouterCommentaire
+);
+router.patch(
+  "/:id/commentaires/:commentId",
+  protegerRoute,
+  validerProduitId,
+  modifierCommentaire
+);
+router.delete(
+  "/:id/commentaires/:commentId",
+  protegerRoute,
+  validerProduitId,
+  supprimerCommentaire
 );
 
 module.exports = router;

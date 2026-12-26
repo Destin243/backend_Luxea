@@ -113,8 +113,12 @@ Pour envoyer les photos d’une boutique existante, l’application demande les 
 | `POST /presigned-urls` | Oui, vendeur | `images`: tableau d’objets `{ "contentType": "image/jpeg" }` | `200`, tableau `urls` avec `key`, `uploadUrl`, `contentType` |
 | `POST /finaliser` | Oui, vendeur | `description`, `imageKeys` (clés renvoyées par la route précédente) | `201`, `product`, `images` |
 | `POST /:id/soutien` | Oui | Aucun | `200`, `soutiens`, `aSoutenu`; cette action ajoute ou retire le soutien |
-| `GET /:id/commentaires` | Non | Aucun | `200`, tableau `commentaires` |
-| `POST /:id/commentaires` | Oui | `commentaire` | `201`, `comment`, nombre `commentaires` |
+| `GET /:id/commentaires` | Non | `limit` (défaut 30, max 100), `offset` (défaut 0) | `200`, `commentaires`, `total`, `has_more`, `next_offset` |
+| `POST /:id/commentaires` | Oui | `commentaire`, `parent_comment_id` facultatif | `201`, `comment`, nombre `commentaires`; le parent crée une réponse |
+| `PATCH /:id/commentaires/:commentId` | Oui, auteur | `commentaire` | `200`, commentaire modifié |
+| `DELETE /:id/commentaires/:commentId` | Oui, auteur | Aucun | `200`, commentaire supprimé et compteur actualisé; ses réponses sont supprimées avec lui |
+
+Les commentaires peuvent être signalés avec `POST /api/privacy/reports` (`target_type: "comment"`, `target_id`, `reason`). Les raisons acceptées sont `spam`, `fraud`, `harassment`, `inappropriate` et `other`.
 
 ### Publier des photos avec R2
 
